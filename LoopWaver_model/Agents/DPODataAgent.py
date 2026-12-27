@@ -64,9 +64,8 @@ class DPODataAgent:
         return str(step)
 
     @staticmethod
-    def extract_dpo_pairs(reward_results, min_reward_diff=0.2, random_seed=42):
+    def extract_dpo_pairs(reward_results, min_reward_diff=0.2):
         """Extract positive/negative sample pairs from reward scores."""
-        random.seed(random_seed)
         dpo_pairs = []
         valid_count = 0
 

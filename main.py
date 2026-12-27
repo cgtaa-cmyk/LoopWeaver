@@ -70,6 +70,8 @@ async def main():
                       help="LoopWeaver generation model name Gen_train (required when generator=loopweaver)")
     parser.add_argument("--dataset_dir", type=str, help="Specify the dataset directory", required=True)
     parser.add_argument("--output_dir", type=str, help="Specify the output directory", required=True)
+    parser.add_argument("--checkpoint_dir", help="Directory for this run's checkpoints. "
+                        "Use a fresh directory to generate new outputs.")
 
     args = parser.parse_args()
     generator_type = args.generator
@@ -97,7 +99,9 @@ async def main():
         model_name = f"{os.path.basename(plan_model)}_{os.path.basename(gen_model)}"
     else:
         model_name = os.path.basename(model)
-    checkpoint_dir = os.path.join("longGenBench_output", model_name, f"{generator_type}_checkpoints_{dataset_name}")
+    checkpoint_dir = args.checkpoint_dir or os.path.join(
+        "longGenBench_output", model_name, f"{generator_type}_checkpoints_{dataset_name}"
+    )
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     semaphore = asyncio.Semaphore(100)

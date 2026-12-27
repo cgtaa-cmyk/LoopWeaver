@@ -126,26 +126,45 @@ python main.py \
 | `--model` | Base model name (required for `base`). |
 | `--dataset_dir` | Path to the input JSON file. Use `datasets/test/data.json` for the benchmark. |
 | `--output_dir` | Path to write the generated output. |
+| `--checkpoint_dir` | Optional directory for this run's checkpoints. By default, inference resumes from a directory based on the model, generator and dataset name. |
+
+To generate fresh responses, choose an empty checkpoint directory and a new output file. Changing only `--output_dir` can reuse cached responses. To resume an interrupted run, reuse its checkpoint directory.
 
 ## Evaluation
+
+Each command scores a saved output file once per selected method. It does not regenerate responses or average across runs. Evaluating the same file again measures variation in judging. For an average across independent generations, keep a separate output file and evaluation report for each generation.
+
+The scripts leave randomness to the underlying libraries. Repeated calls can return identical results. The `seed` directory and the prompt checker's `--seed` argument refer to training data.
+
+Use the examples below for one method. For a single pass over all four methods, configure `SAMPLE_PATHS` in [common.py](evaluation/Constraont_Acc/common.py) and omit the method and sample arguments.
 
 ### Constraint accuracy
 
 ```bash
-python evaluation/eval_acc.py                       # all four methods
-# python evaluation/eval_acc.py --method loopweaver # single method
-# python evaluation/eval_acc.py --method baseline
-# python evaluation/eval_acc.py --method gen-only
-# python evaluation/eval_acc.py --method plan-only
+python evaluation/eval_acc.py --method loopweaver \
+  --sample /path/to/output.json --model /path/to/Qwen2.5-7B-Instruct \
+  --out accuracy.json
 ```
 
-Constraint accuracy is the fraction of task constraints satisfied in the output, judged by an LLM with a strict denominator (a missing unit counts as failure).
+Choose `baseline`, `gen-only`, `plan-only` or `loopweaver`. Supply all 400 benchmark rows for a full evaluation. The script counts scheduled checks in the supplied rows, including checks for missing units. It sends each matched check to the judge once. The same judgments produce all three percentages below.
+
+| Field | Per constraint type | Overall |
+|---|---|---|
+| `acc_conditional` | Passed / judged | Mean of the three unrounded type scores |
+| `coverage` | Judged / scheduled | Total judged / total scheduled |
+| `acc_strict` | Passed / scheduled, counting missing units as failures | Mean of the three unrounded type scores |
+
+The report includes the counts `yes`, `judged` and `expected` for Once, Range and Periodic. A zero denominator gives `null` (displayed as `N/A`). An accuracy average requires all three type scores.
+
+Earlier releases rounded each strict score before averaging. Both averages now use full precision before rounding to two decimal places, which can change the last displayed digit of the strict average.
 
 ### Text quality
 
+Set `JUDGE_ENDPOINT` to the full chat completions URL of your judge and provide the credential via `JUDGE_API_KEY` or `--key-file`.
+
 ```bash
-python evaluation/eval_quality.py                     # all four methods
-# python evaluation/eval_quality.py --methods loopweaver
+python evaluation/eval_quality.py --methods loopweaver \
+  --sample /path/to/output.json --out quality.json
 ```
 
-Text quality is judged on four dimensions — Narrative Continuity, Entity & Memory Persistence, Temporal Groundedness, and Affective Consistency — and converted to a 0–100 score via `(native 1..5 - 1) * 25`. Requires an API key (see `JUDGE_API_KEY`).
+The judge scores Narrative Continuity, Entity & Memory Persistence, Temporal Groundedness and Affective Consistency at temperature 0. Each score is converted to a 0–100 scale via `(score - 1) * 25`. The script saves per-response scores and prints their means. Failed requests may be retried, with only one successful judgment counted per response.

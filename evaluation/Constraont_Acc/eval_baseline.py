@@ -13,13 +13,12 @@ METHOD = "baseline"
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sample", default=SAMPLE_PATHS[METHOD])
-    ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--model", default=MODEL_PATH)
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
     rows = load_rows(args.sample)
-    result = run(rows, get_units_output_blocks, args.model, args.seed)
+    result = run(rows, get_units_output_blocks, args.model)
     result["method"] = METHOD
     result["sample"] = args.sample
     result["n_rows"] = len(rows)

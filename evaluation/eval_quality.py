@@ -11,10 +11,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "Constraont_Acc"))
-from common import SAMPLE_PATHS, load_rows  
+from common import SAMPLE_PATHS, load_rows
 
 RUBRIC = HERE / "Text_Quality" / "judge.txt"
-ENDPOINT = ""
+ENDPOINT = os.environ.get("JUDGE_ENDPOINT", "").strip()
 MODEL = "gpt-4o-mini"
 TEMPERATURE = 0
 MAX_TOKENS = 256
@@ -89,12 +89,21 @@ def judge_one(payload, key):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Score each saved response once for text quality.")
     ap.add_argument("--key-file", default=DEFAULT_KEY_FILE)
-    ap.add_argument("--methods", nargs="*", default=list(METHODS))
+    ap.add_argument("--methods", nargs="+", choices=METHODS, default=list(METHODS))
+    ap.add_argument("--sample", help="Input JSON or JSONL file for a single method")
     ap.add_argument("--limit", type=int, default=0, help="Only test the first N samples (0=all)")
     ap.add_argument("--out", default=None, help="Save per-prompt scores to JSON")
     args = ap.parse_args()
+    if len(set(args.methods)) != len(args.methods):
+        ap.error("specify each method only once")
+    if args.sample and len(args.methods) != 1:
+        ap.error("--sample requires a single method in --methods")
+    if not args.sample and any(not SAMPLE_PATHS[m] for m in args.methods):
+        ap.error("provide --sample for a single method or configure SAMPLE_PATHS")
+    if not ENDPOINT:
+        ap.error("set JUDGE_ENDPOINT to the judge's full chat completions URL")
 
     rubric = RUBRIC.read_text(encoding="utf-8")
     key = read_key(args.key_file)
@@ -102,7 +111,7 @@ def main():
     report = {}
     all_scores = {}
     for method in args.methods:
-        rows = load_rows(SAMPLE_PATHS[method])
+        rows = load_rows(args.sample or SAMPLE_PATHS[method])
         if args.limit:
             rows = rows[: args.limit]
 

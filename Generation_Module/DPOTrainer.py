@@ -1,6 +1,6 @@
 import torch
 from transformers import (AutoModelForCausalLM, AutoTokenizer, Trainer,
-                          TrainingArguments,PreTrainedModel,AutoConfig)
+                          PreTrainedModel,AutoConfig)
 from functools import partial
 import logging
 import json
@@ -15,9 +15,9 @@ import torch.nn as nn
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
 from peft import PeftConfig, PeftModel
 from peft import LoraConfig, TaskType, get_peft_model
-import random
+
 logger = logging.getLogger(__name__)
-random.seed(42)
+
 
 @dataclass
 class ModelArguments:
@@ -42,7 +42,8 @@ class DataArguments:
 
 
 @dataclass
-class TrainingArguments(transformers.TrainingArguments):
+class TrainingArguments:
+    """Command-line options for this training script."""
     optim: str = field(default="adamw_torch", metadata={"help": "The optimizer to use."})
     use_lora: bool = field(default=True)
     output_dir : str = field(default=None)
@@ -53,6 +54,7 @@ class TrainingArguments(transformers.TrainingArguments):
     logging_steps : int = field(default=10)
     logging_dir : str = field(default=None)
     bf16 : bool = field(default=True)
+    fp16 : bool = field(default=False)
     num_train_epochs: int = field(default=10)
 
 def load_model_and_tokenizer(

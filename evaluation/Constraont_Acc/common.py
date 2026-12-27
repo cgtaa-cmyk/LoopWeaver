@@ -1,8 +1,6 @@
 import json
 import re
 
-from vllm import LLM, SamplingParams
-
 KINDS = ("once", "range", "periodic")
 MODEL_PATH = "/Qwen2.5-7B-Instruct"
 
@@ -26,7 +24,10 @@ SAMPLE_PATHS = {
 
 
 def load_rows(path):
-    text = open(path, encoding="utf-8").read().lstrip()
+    if not path:
+        raise ValueError("Provide --sample or configure SAMPLE_PATHS in common.py")
+    with open(path, encoding="utf-8") as source:
+        text = source.read().lstrip()
     if text.startswith("["):
         return json.loads(text)
     rows = []
@@ -90,30 +91,64 @@ def build_prompts(rows, get_units):
     return prompts, refs
 
 
-def strict_acc(rows, labels):
+def percentage(count, total):
+    return round(100.0 * count / total, 2) if total else None
+
+
+def accuracy(passed, totals):
+    scores = {k: percentage(passed[k], totals[k]) for k in KINDS}
+    scores["Avg."] = (
+        round(sum(100.0 * passed[k] / totals[k] for k in KINDS) / len(KINDS), 2)
+        if all(totals.values()) else None
+    )
+    return scores
+
+
+def summarize(rows, labels):
+    """Compute both denominators from the same set of judgments."""
     expected = {k: sum(len(r["checks_" + k]) for r in rows) for k in KINDS}
+    judged = {k: 0 for k in KINDS}
     yes = {k: 0 for k in KINDS}
     for x in labels:
+        judged[x["kind"]] += 1
         if x["label"] == "yes":
             yes[x["kind"]] += 1
-    return {k: round(100.0 * yes[k] / expected[k], 2) for k in KINDS}
+
+    coverage = {k: percentage(judged[k], expected[k]) for k in KINDS}
+    coverage["overall"] = percentage(sum(judged.values()), sum(expected.values()))
+    return {
+        "n_prompts": sum(judged.values()),
+        "expected": expected,
+        "judged": judged,
+        "yes": yes,
+        "coverage": coverage,
+        "acc_conditional": accuracy(yes, judged),
+        "acc_strict": accuracy(yes, expected),
+    }
 
 
-def run(rows, get_units, model_path, seed=42):
-    llm = LLM(model=model_path, tensor_parallel_size=1)
+def strict_acc(rows, labels):
+    """Return the original per-type scores for existing callers."""
+    strict = summarize(rows, labels)["acc_strict"]
+    return {k: strict[k] for k in KINDS}
+
+
+def run(rows, get_units, model_path):
     prompts, refs = build_prompts(rows, get_units)
+    if not prompts:
+        return summarize(rows, [])
+
+    from vllm import LLM, SamplingParams
+
+    llm = LLM(model=model_path, tensor_parallel_size=1)
     outputs = llm.generate(
         prompts,
-        SamplingParams(temperature=0.95, top_p=0.95, max_tokens=10, seed=seed),
+        SamplingParams(temperature=0.95, top_p=0.95, max_tokens=10),
     )
+    if len(outputs) != len(refs):
+        raise RuntimeError(f"Expected {len(refs)} judgments, received {len(outputs)}")
     labels = [
         {"kind": kind, "label": ("yes" if "yes" in o.outputs[0].text.strip().lower() else "no")}
         for o, (ri, kind, ident) in zip(outputs, refs)
     ]
-    acc = strict_acc(rows, labels)
-    acc["Avg."] = round(sum(acc[k] for k in KINDS) / 3, 2)
-    return {
-        "n_prompts": len(prompts),
-        "expected": {k: sum(len(r["checks_" + k]) for r in rows) for k in KINDS},
-        "acc_strict": acc,
-    }
+    return summarize(rows, labels)
