@@ -33,7 +33,7 @@ class DataArguments:
     )
     eval_data_path: str = field(
         default=None,
-        metadata={"help": "Path to the test data."},
+        metadata={"help": "Path to the generated dev preference pairs."},
     )
 
     max_length: int = field(default=2048, metadata={"help":"Maximum all sequence length."},)

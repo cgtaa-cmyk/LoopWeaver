@@ -3,9 +3,8 @@
 # LoopWeaver one-click training script: run the planning training (Plan_train) and
 # generation training (Gen_train) pipelines in sequence.
 #
-# The dataset is already split into train/dev (datasets/{train,dev}/data.json); each stage
-# runs train and dev separately. DPO training uses the train preference pairs as train_data
-# and the dev preference pairs as eval_data.
+# Both passes start from the same seed prompts. Generate the planning and
+# generation preference pairs locally. The dev pass shares prompts with train.
 #
 # Usage:
 #   bash train_pipeline.sh            # run all (planning + generation)
@@ -23,12 +22,10 @@ MODEL_NAME="Qwen2.5-7B-Instruct"
 # Base model path (used by DPO training / LoRA merge, the real from_pretrained path)
 BASE_MODEL_PATH="/path/to/model"
 
-# train / dev dataset
-TRAIN_DATA="${ROOT}/datasets/train/data.json"
-DEV_DATA="${ROOT}/datasets/dev/data.json"
-
-# Output root directory
-OUT="${ROOT}/training_output"
+# Use a fresh output root for each run. Both stages use this same root.
+SEED_DATA="${SEED_DATA:-$ROOT/datasets/seed/data.json}"
+OUT="${OUT:-$ROOT/training_output/seed_run}"
+[[ "$OUT" = /* ]] || OUT="$PWD/$OUT"
 
 # GPUs used by DPO training (data generation steps go through the vLLM service)
 GPU_PLAN=0
@@ -36,6 +33,20 @@ GPU_GEN=1
 # ================================================================
 
 log() { echo "[$(date '+%F %T')] $*"; }
+
+# Check provenance before using saved plans or passing preference pairs to DPO.
+check_prompts() {
+    python "$ROOT/utils/check_prompts.py" --seed "$SEED_DATA" "$@"
+}
+
+# Checkpoints are keyed by example index. Never import them from an earlier run.
+start_stage() {
+    mkdir -p "$OUT"
+    if ! mkdir "$1"; then
+        echo "Cannot create $1. Use a fresh OUT directory for a new run." >&2
+        exit 1
+    fi
+}
 
 # Merge LoRA into the base model to produce a directly usable model
 merge_lora() {
@@ -50,25 +61,25 @@ merge_lora() {
 run_planning() {
     local p="$OUT/planning"
 
-    log "=== [Planning] Step1: Filter sub-plans (train / dev) ==="
-    python "$ROOT/Planning_Module/Filter_example_use.py" \
-        --model "$MODEL_NAME" --examples_file "$TRAIN_DATA" --output_dir "$p/train_output"
-    python "$ROOT/Planning_Module/Filter_example_use.py" \
-        --model "$MODEL_NAME" --examples_file "$DEV_DATA" --output_dir "$p/dev_output"
+    check_prompts
+    start_stage "$p"
+    local pass
+    for pass in train dev; do
+        log "=== [Planning] Sample and filter plans ($pass) ==="
+        python "$ROOT/Planning_Module/Filter_example_use.py" \
+            --model "$MODEL_NAME" --examples_file "$SEED_DATA" --sample_count 0 \
+            --output_dir "$p/${pass}_output"
 
-    log "=== [Planning] Step2: Compute rewards (train / dev) ==="
-    python "$ROOT/Planning_Module/Reward_example_use.py" \
-        --input_file "$p/train_output/planning_results.json" --output_dir "$p/reward_train"
-    python "$ROOT/Planning_Module/Reward_example_use.py" \
-        --input_file "$p/dev_output/planning_results.json" --output_dir "$p/reward_dev"
+        log "=== [Planning] Score plans and build preference pairs ($pass) ==="
+        python "$ROOT/Planning_Module/Reward_example_use.py" \
+            --input_file "$p/${pass}_output/planning_results.json" --output_dir "$p/reward_$pass"
+        python "$ROOT/Planning_Module/DPO_example_use.py" \
+            --input "$p/reward_$pass/reward_results.json" --output "$p/$pass/high_quality_pairs.json"
+    done
 
-    log "=== [Planning] Step3: Generate DPO preference pairs (train / dev) ==="
-    python "$ROOT/Planning_Module/DPO_example_use.py" \
-        --input "$p/reward_train/reward_results.json" --output "$p/train/high_quality_pairs.json"
-    python "$ROOT/Planning_Module/DPO_example_use.py" \
-        --input "$p/reward_dev/reward_results.json" --output "$p/dev/high_quality_pairs.json"
-
-    log "=== [Planning] Step4: DPO training ==="
+    check_prompts --plans "$p/train_output/planning_results.json" "$p/dev_output/planning_results.json" \
+        --pairs "$p/train/high_quality_pairs.json" "$p/dev/high_quality_pairs.json"
+    log "=== [Planning] DPO training ==="
     (cd "$ROOT/Planning_Module" && CUDA_VISIBLE_DEVICES="$GPU_PLAN" python DPOTrainer.py \
         --model_name_or_path "$BASE_MODEL_PATH" \
         --train_data_path "$p/train/high_quality_pairs.json" \
@@ -84,7 +95,7 @@ run_planning() {
         --bf16 true \
         --optim "adamw_torch")
 
-    log "=== [Planning] Step5: Merge LoRA -> plan_train ==="
+    log "=== [Planning] Merge LoRA -> plan_train ==="
     merge_lora "$BASE_MODEL_PATH" "$p/DPO_output" "$p/plan_train_merged"
     log "=== [Planning] done: Plan_train at $p/plan_train_merged ==="
 }
@@ -92,36 +103,29 @@ run_planning() {
 # ------------------- Generation training (Gen_train) -------------------
 run_generation() {
     local g="$OUT/generation"
-    local pt="$OUT/planning/train_output/planning_results.json"
-    local pd="$OUT/planning/dev_output/planning_results.json"
+    local p="$OUT/planning"
 
-    log "=== [Generation] Step1: Filter planning results (train / dev) ==="
-    python "$ROOT/Generation_Module/FilterResult.py" \
-        --input_file "$pt" --output_file "$g/filter/train.json"
-    python "$ROOT/Generation_Module/FilterResult.py" \
-        --input_file "$pd" --output_file "$g/filter/dev.json"
+    check_prompts --plans "$p/train_output/planning_results.json" "$p/dev_output/planning_results.json"
+    start_stage "$g"
+    local pass
+    for pass in train dev; do
+        log "=== [Generation] Filter plans and generate content ($pass) ==="
+        python "$ROOT/Generation_Module/FilterResult.py" \
+            --input_file "$p/${pass}_output/planning_results.json" \
+            --output_file "$g/filter/$pass.json"
+        python "$ROOT/Generation_Module/Generate.py" \
+            --model "$MODEL_NAME" --input_file "$g/filter/$pass.json" --output_dir "$g/generate_$pass"
 
-    log "=== [Generation] Step2: Generate content from plans (train / dev) ==="
-    python "$ROOT/Generation_Module/Generate.py" \
-        --model "$MODEL_NAME" --input_file "$g/filter/train.json" --output_dir "$g/generate_train"
-    python "$ROOT/Generation_Module/Generate.py" \
-        --model "$MODEL_NAME" --input_file "$g/filter/dev.json" --output_dir "$g/generate_dev"
+        log "=== [Generation] Score outputs and build preference pairs ($pass) ==="
+        python "$ROOT/Generation_Module/Reward_example_use.py" \
+            --input_file "$g/generate_$pass/generated_$pass.json" --output_dir "$g/reward_$pass"
+        python "$ROOT/Generation_Module/DPO_example_use.py" \
+            --input "$g/reward_$pass/reward_results.json" --output "$g/$pass/high_quality_pairs.json" \
+            --format pairs --min_diff 0.5
+    done
 
-    log "=== [Generation] Step3: Compute generation quality rewards (train / dev) ==="
-    python "$ROOT/Generation_Module/Reward_example_use.py" \
-        --input_file "$g/generate_train/generated_train.json" --output_dir "$g/reward_train"
-    python "$ROOT/Generation_Module/Reward_example_use.py" \
-        --input_file "$g/generate_dev/generated_dev.json" --output_dir "$g/reward_dev"
-
-    log "=== [Generation] Step4: Generate DPO preference pairs (train / dev, --format pairs --min_diff 0.5) ==="
-    python "$ROOT/Generation_Module/DPO_example_use.py" \
-        --input "$g/reward_train/reward_results.json" --output "$g/train/high_quality_pairs.json" \
-        --format pairs --min_diff 0.5
-    python "$ROOT/Generation_Module/DPO_example_use.py" \
-        --input "$g/reward_dev/reward_results.json" --output "$g/dev/high_quality_pairs.json" \
-        --format pairs --min_diff 0.5
-
-    log "=== [Generation] Step5: DPO training ==="
+    check_prompts --pairs "$g/train/high_quality_pairs.json" "$g/dev/high_quality_pairs.json"
+    log "=== [Generation] DPO training ==="
     (cd "$ROOT/Generation_Module" && CUDA_VISIBLE_DEVICES="$GPU_GEN" python DPOTrainer.py \
         --model_name_or_path "$BASE_MODEL_PATH" \
         --train_data_path "$g/train/high_quality_pairs.json" \
@@ -137,7 +141,7 @@ run_generation() {
         --bf16 true \
         --optim "adamw_torch")
 
-    log "=== [Generation] Step6: Merge LoRA -> gen_train ==="
+    log "=== [Generation] Merge LoRA -> gen_train ==="
     merge_lora "$BASE_MODEL_PATH" "$g/DPO_output" "$g/gen_train_merged"
     log "=== [Generation] done: Gen_train at $g/gen_train_merged ==="
 }
@@ -149,7 +153,3 @@ case "${1:-all}" in
     all)        run_planning; run_generation ;;
     *) echo "Usage: $0 [planning|generation|all]"; exit 1 ;;
 esac
-
-log "All training pipelines finished. Outputs:"
-log "  Plan_train: $OUT/planning/plan_train_merged"
-log "  Gen_train : $OUT/generation/gen_train_merged"

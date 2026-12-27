@@ -84,7 +84,8 @@ async def main():
                       help="Specify the output directory (default: planning_results)")
     parser.add_argument("--max_concurrent", type=int, default=5,
                       help="Maximum number of concurrent tasks (default: 5)")
-    parser.add_argument("--examples_file", type=str, default="../datasets/Dataset_short.json",
+    parser.add_argument("--examples_file", type=str,
+                      default=os.path.join(os.path.dirname(__file__), "..", "datasets", "seed", "data.json"),
                       help="Path to a JSON file containing examples")
     parser.add_argument("--sample_count", type=int, default=800,
                       help="Number of examples to sample from the dataset (default: 800)")

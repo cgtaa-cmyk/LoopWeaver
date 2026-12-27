@@ -10,8 +10,8 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from LoopWaver_model.Agents.GenerationAgent import GenerationAgent
 
-async def process_example(model, example, semaphore):
-    async with semaphore:
+async def process_example(model, example, semaphore, example_slots):
+    async with example_slots:
         max_retries = 3
         retry_count = 0
         while retry_count < max_retries:
@@ -51,9 +51,11 @@ async def main():
 
     input_name = os.path.splitext(os.path.basename(input_file))[0]
 
+    # A document must not hold a permit needed by its own segment requests.
+    example_slots = asyncio.Semaphore(400)
     semaphore = asyncio.Semaphore(400)
 
-    tasks = [process_example(model, example, semaphore) for example in dataset]
+    tasks = [process_example(model, example, semaphore, example_slots) for example in dataset]
     final_outputs = await tqdm.gather(*tasks, desc=f"Processing {input_name}")
 
     for output in final_outputs:

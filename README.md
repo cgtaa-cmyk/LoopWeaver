@@ -31,75 +31,53 @@ Start a vLLM server serving the base (or trained) model before running inference
 
 ### Training
 
-Training consists of two independent DPO pipelines. The dataset is pre-split into `train`/`dev`, and every stage runs train and dev separately. DPO training uses the train preference pairs as training data and the dev pairs as evaluation data.
+Generate the preference data locally from [400 seed prompts](datasets/seed/data.json). The training script samples plans twice from this pool and writes the results to separate directories. Each pass produces its own filtered plans, rewards and preference pairs. The generation stage uses the corresponding pass's plans.
 
-**One-click script:**
+| Pass | Input to each DPO trainer | Use |
+|---|---|---|
+| `train` | `--train_data_path` | Update the model on the generated preference pairs. |
+| `dev` | `--eval_data_path` | Supply a second set of pairs for diagnostics on the same prompts. |
 
-```bash
-bash train_pipeline.sh              # planning + generation
-# bash train_pipeline.sh planning   # planning only
-# bash train_pipeline.sh generation # generation only
-```
+The two passes can produce identical outputs or pairs. A dev metric measures performance on familiar prompts and cannot establish generalization to unseen prompts. Use [the benchmark](datasets/test/data.json) for evaluation.
 
-Before running, set the paths in the configuration block at the top of `train_pipeline.sh`:
+#### Run the pipeline
 
-```bash
-MODEL_NAME="Qwen2.5-7B-Instruct"          # model name for llms.py steps
-BASE_MODEL_PATH="/path/to/model"          # base model path for DPO training / LoRA merge
-TRAIN_DATA="/path/to/datasets/train/data.json"
-DEV_DATA="/path/to/datasets/dev/data.json"
-OUT="/path/to/training_output"
-```
-
-**Planning pipeline (Plan_train):** `filter → reward → DPO data → DPO train → merge LoRA`
+Set `MODEL_NAME`, `BASE_MODEL_PATH`, `GPU_PLAN` and `GPU_GEN` in [train_pipeline.sh](train_pipeline.sh). Start the model server, then run these commands from the repository root.
 
 ```bash
-# 1. Generate + filter plans (train and dev)
-python Planning_Module/Filter_example_use.py --model <model> --examples_file <train.json> --output_dir <planning/train_output>
-python Planning_Module/Filter_example_use.py --model <model> --examples_file <dev.json>   --output_dir <planning/dev_output>
-
-# 2. Compute rewards
-python Planning_Module/Reward_example_use.py --input_file <planning/train_output/planning_results.json> --output_dir <planning/reward_train>
-
-# 3. Build DPO preference pairs
-python Planning_Module/DPO_example_use.py --input <planning/reward_train/reward_results.json> --output <planning/train/high_quality_pairs.json>
-
-# 4. DPO training
-python Planning_Module/DPOTrainer.py \
-  --model_name_or_path <base> --train_data_path <planning/train/high_quality_pairs.json> \
-  --eval_data_path <planning/dev/high_quality_pairs.json> --output_dir <planning/DPO_output>
-
-# 5. Merge LoRA
-python Generation_Module/merge_lora_model.py --base_model_path <base> --lora_weights_path <planning/DPO_output> --output_path <plan_train_merged>
+export SEED_DATA="$PWD/datasets/seed/data.json"
+export OUT="$PWD/training_output/run_01"
+python utils/check_prompts.py --seed "$SEED_DATA"
+bash train_pipeline.sh
 ```
 
-**Generation pipeline (Gen_train):** `filter → generate → reward → DPO data → DPO train → merge LoRA`
+To run the stages separately, use the following commands in place of the last command above. Keep the same `SEED_DATA` and `OUT` for both stages.
 
 ```bash
-# 1. Filter planning results (train and dev)
-python Generation_Module/FilterResult.py --input_file <planning/train_output/planning_results.json> --output_file <generation/filter/train.json>
-
-# 2. Generate content from the filtered plans
-python Generation_Module/Generate.py --model <model> --input_file <generation/filter/train.json> --output_dir <generation/generate_train>
-
-# 3. Compute generation rewards
-python Generation_Module/Reward_example_use.py --input_file <generation/generate_train/generated_train.json> --output_dir <generation/reward_train>
-
-# 4. Build DPO preference pairs (--format pairs --min_diff 0.5)
-python Generation_Module/DPO_example_use.py --input <generation/reward_train/reward_results.json> --output <generation/train/high_quality_pairs.json> --format pairs --min_diff 0.5
-
-# 5. DPO training
-python Generation_Module/DPOTrainer.py \
-  --model_name_or_path <base> --train_data_path <generation/train/high_quality_pairs.json> \
-  --eval_data_path <generation/dev/high_quality_pairs.json> --output_dir <generation/DPO_output>
-
-# 6. Merge LoRA
-python Generation_Module/merge_lora_model.py --base_model_path <base> --lora_weights_path <generation/DPO_output> --output_path <gen_train_merged>
+bash train_pipeline.sh planning
+bash train_pipeline.sh generation
 ```
+
+Choose a fresh `OUT` for each new run. The script refuses to overwrite a stage directory because the intermediate checkpoints use example indices. The generation stage requires both sets of planning results from the same run.
+
+#### How the pairs are generated
+
+1. **Planning.** For each pass, `Planning_Module/Filter_example_use.py` reads the full seed pool (`--sample_count 0`), generates plans and filters them. `Reward_example_use.py` scores the plans and `DPO_example_use.py` constructs preference pairs.
+2. **Generation.** For each pass, `Generation_Module/FilterResult.py` selects plans, `Generate.py` generates the content, and the reward and DPO scripts build pairs with `--format pairs --min_diff 0.5`.
+3. **Training within each stage.** The stage's `DPOTrainer.py` receives the two pair files below. The script then merges the LoRA weights. Filtering can leave different numbers of pairs in each pass.
+
+| Output under `$OUT` | Contents |
+|---|---|
+| `planning/{train,dev}_output/planning_results.json` | Sampled plans and filtering results |
+| `planning/{train,dev}/high_quality_pairs.json` | Planning preferences |
+| `generation/{train,dev}/high_quality_pairs.json` | Generation preferences |
+| `planning/plan_train_merged`, `generation/gen_train_merged` | Merged models |
 
 ## Dataset Preparation
 
-Datasets are stored under `datasets/{train,dev,test}/data.json`, each as a JSON list of examples. Each example has the following fields:
+The repository provides two JSON lists. [Seed](datasets/seed/data.json) contains the prompts and constraints used to generate local training data. [Test](datasets/test/data.json) contains 400 benchmark examples. Only the overlap check reads the test file during the training workflow. The model receives only seed prompts and their generated records in these stages.
+
+To use a custom seed pool, set `SEED_DATA` to a JSON file with the fields below. Run `python utils/check_prompts.py --seed "$SEED_DATA"` to check for repeated seed prompts and seed/test overlap. The check applies Unicode NFKC normalization, case folding and whitespace normalization. It flags matching constraint fields for manual review. It does not check semantic similarity.
 
 | Field | Description |
 |---|---|
@@ -111,7 +89,11 @@ Datasets are stored under `datasets/{train,dev,test}/data.json`, each as a JSON 
 | `checks_range` | Range constraints (span multiple units), keyed by unit index. |
 | `checks_periodic` | Periodic constraints, keyed by unit index. |
 
-Place your own `train.json`/`dev.json`/`test.json` under [datasets/](./datasets/) and set the paths in `train_pipeline.sh` or pass `--dataset_dir` at inference time.
+### Data version note
+
+In [revision 94ea682](https://github.com/cgtaa-cmyk/LoopWeaver/tree/94ea682e2002a31d8c1585dfb6405a1302258362/datasets), the published script read separate train and dev files. Rows 401–500 of that dev file were identical to test rows 1–100 (all 100 Week examples, counting from 1). This revision removes the static dev file and renames the unchanged train file to `datasets/seed/data.json`. The test file is unchanged.
+
+The seed and test files have no identical normalized prompts. One Week example (seed row 43, test row 1) shares all three sets of checks and differs only in the minimum length per entry (200 versus 100 words).
 
 ## Quick Start
 
@@ -122,7 +104,7 @@ python main.py \
   --generator loopweaver \
   --plan_model <planning_model_name> \
   --gen_model <generation_model_name> \
-  --dataset_dir /path/to/dataset.json \
+  --dataset_dir datasets/test/data.json \
   --output_dir /path/to/output.json
 ```
 
@@ -132,7 +114,7 @@ python main.py \
 python main.py \
   --generator base \
   --model <model_name> \
-  --dataset_dir /path/to/dataset.json \
+  --dataset_dir datasets/test/data.json \
   --output_dir /path/to/output.json
 ```
 
@@ -142,7 +124,7 @@ python main.py \
 | `--plan_model` | Planning model name (required for `loopweaver`). |
 | `--gen_model` | Generation model name (required for `loopweaver`). |
 | `--model` | Base model name (required for `base`). |
-| `--dataset_dir` | Path to the input dataset. |
+| `--dataset_dir` | Path to the input JSON file. Use `datasets/test/data.json` for the benchmark. |
 | `--output_dir` | Path to write the generated output. |
 
 ## Evaluation
