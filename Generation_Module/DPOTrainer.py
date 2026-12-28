@@ -13,8 +13,7 @@ import torch
 import transformers
 import torch.nn as nn
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
-from peft import PeftConfig, PeftModel
-from peft import LoraConfig, TaskType, get_peft_model
+from peft import LoraConfig, TaskType
 
 logger = logging.getLogger(__name__)
 
@@ -55,11 +54,17 @@ class TrainingArguments:
     logging_dir : str = field(default=None)
     bf16 : bool = field(default=True)
     fp16 : bool = field(default=False)
-    num_train_epochs: int = field(default=10)
+    # Appendix G.1 defaults for new runs.
+    num_train_epochs: int = field(default=3)
+    lora_rank: int = field(default=16)
+    lora_dropout: float = field(default=0.05)
+    disable_dropout: bool = field(default=False)
+    gradient_accumulation_steps: int = field(default=16)
+    warmup_ratio: float = field(default=0.1)
+
 
 def load_model_and_tokenizer(
     model_path: str,
-    use_lora: bool = True,
     bf16: bool = False,
     fp16: bool = False,
 ):
@@ -80,19 +85,6 @@ def load_model_and_tokenizer(
     )
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     tokenizer.pad_token = tokenizer.eos_token
-    if use_lora:
-        from peft import LoraConfig, TaskType, get_peft_model
-        lora_config = LoraConfig(
-                    task_type=TaskType.CAUSAL_LM,
-                    r=8,
-                    lora_alpha=32,
-                    lora_dropout=0.1,
-                    inference_mode=False,
-                )
-
-        model = get_peft_model(model, lora_config)
-        model.print_trainable_parameters()
-
     return model, tokenizer
 
 def preprocessing(example, args, tokenizer):
@@ -181,7 +173,6 @@ if __name__ == "__main__":
 
     model, tokenizer = load_model_and_tokenizer(
         model_path=model_args.model_name_or_path,
-        use_lora=training_args.use_lora,
         bf16=training_args.bf16,
         fp16=training_args.fp16,
     )
@@ -241,10 +232,13 @@ if __name__ == "__main__":
         beta=0.1,
         loss_type='sigmoid',
         label_smoothing=0.05,
-        use_liger_loss=False,
+        disable_dropout=training_args.disable_dropout,
         sync_ref_model=False,
         per_device_train_batch_size=training_args.per_device_train_batch_size,
         num_train_epochs=training_args.num_train_epochs,
+        gradient_accumulation_steps=training_args.gradient_accumulation_steps,
+        warmup_ratio=training_args.warmup_ratio,
+        optim=training_args.optim,
         bf16=training_args.bf16,
         fp16=training_args.fp16,
         learning_rate=5e-6,
@@ -257,14 +251,17 @@ if __name__ == "__main__":
         label_names=["chosen", "rejected"],
     )
 
-    lora_config = LoraConfig(
-        r=8,
-        lora_alpha=32,
-        lora_dropout=0.05,
-        bias="none",
-        task_type=TaskType.CAUSAL_LM,
-        target_modules=["q_proj", "v_proj"]
-    )
+    # Let TRL attach the adapter once, using the same settings in both stages.
+    lora_config = None
+    if training_args.use_lora:
+        lora_config = LoraConfig(
+            r=training_args.lora_rank,
+            lora_alpha=32,
+            lora_dropout=training_args.lora_dropout,
+            bias="none",
+            task_type=TaskType.CAUSAL_LM,
+            target_modules=["q_proj", "v_proj"],
+        )
 
     dpo_trainer = DPOTrainer(
         model=model,
@@ -272,7 +269,7 @@ if __name__ == "__main__":
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         processing_class=tokenizer,
-        peft_config=lora_config if training_args.use_lora else None
+        peft_config=lora_config,
     )
 
     logger.info("Starting training...")

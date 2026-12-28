@@ -42,6 +42,24 @@ Generate the preference data locally from [400 seed prompts](datasets/seed/data.
 
 The two passes can produce identical outputs or pairs. A dev metric measures performance on familiar prompts and cannot establish generalization to unseen prompts. Use [the benchmark](datasets/test/data.json) for evaluation.
 
+#### DPO training settings
+
+For new runs, both [planning](Planning_Module/DPOTrainer.py) and [generation](Generation_Module/DPOTrainer.py) default to the hyperparameters listed in Appendix G.1. The pipeline inherits these defaults. Both stages use AdamW, learning rate `5e-6`, DPO beta `0.1`, label smoothing `0.05`, LoRA alpha `32` and bfloat16.
+
+| Trainer argument | Default for both stages | Archived 7B planning | Archived 7B generation |
+|---|---:|---:|---:|
+| `--lora_rank` | 16 | 8 | 8 |
+| `--num_train_epochs` | 3 | 10 | 1 |
+| `--lora_dropout` | 0.05 | 0.1 | 0.05 |
+| `--disable_dropout` | false | true | true |
+| `--per_device_train_batch_size` | 1 | 1 | 2 |
+| `--gradient_accumulation_steps` | 16 | 1 | 1 |
+| `--warmup_ratio` | 0.1 | 0 | 0 |
+
+The two archive columns describe one Qwen2.5-7B training run from October 2026 (2,140 planning steps and 107 generation steps). The saved training arguments disabled dropout in both stages despite the dropout rates in the adapter configurations.
+
+The [previous pipeline](https://github.com/cgtaa-cmyk/LoopWeaver/blob/18fc57ef2e5825fd988b8b609227e0e7e9a12ddd/train_pipeline.sh) used rank 8 and requested 10 epochs for both stages. When reproducing a specific checkpoint, pass its recorded settings to the corresponding trainer.
+
 #### Run the pipeline
 
 Set `MODEL_NAME`, `BASE_MODEL_PATH`, `GPU_PLAN` and `GPU_GEN` in [train_pipeline.sh](train_pipeline.sh). Start the model server, then run these commands from the repository root.

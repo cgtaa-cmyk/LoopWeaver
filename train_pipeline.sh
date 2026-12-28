@@ -11,6 +11,7 @@
 #   bash train_pipeline.sh planning   # planning training only
 #   bash train_pipeline.sh generation # generation training only
 #
+# Both stages inherit the Appendix G.1 defaults from their DPOTrainer.py scripts.
 # Adjust the config section below as needed before running.
 set -euo pipefail
 
@@ -87,7 +88,6 @@ run_planning() {
         --output_dir "$p/DPO_output" \
         --logging_dir "$p/DPO_logs" \
         --per_device_train_batch_size 1 \
-        --num_train_epochs 10 \
         --save_steps 1000 \
         --eval_steps 200 \
         --logging_steps 10 \
@@ -133,7 +133,6 @@ run_generation() {
         --output_dir "$g/DPO_output" \
         --logging_dir "$g/DPO_logs" \
         --per_device_train_batch_size 1 \
-        --num_train_epochs 10 \
         --save_steps 1000 \
         --eval_steps 200 \
         --logging_steps 10 \
