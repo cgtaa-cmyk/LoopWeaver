@@ -8,7 +8,9 @@ Official resources of "LoopWeaver: Weaving Feedback Loops into Hierarchical Gene
   <img src="fig/fig_3_01.png" width="80%"/>
 </div>
 
-Specifically, LoopWeaver first constructs and refines a constraint-aware hierarchical plan, followed by feasibility filtering to eliminate invalid plans. It then employs a  deterministic reward mechanism to construct preference pairs for two sequential DPO stages, optimizing planning and generation separately. At inference time, the trained policies are composed into a feed-forward "plan–filter–generate" workflow, enabling segment-by-segment generation conditioned on the corresponding sub-plans and running narrative.
+LoopWeaver applies the [feasibility filter](Planning_Module/Filter_example_use.py) only when constructing preference data offline. A shared deterministic reward ranks units to form preference pairs for two sequential DPO stages, one for planning and one for generation.
+
+At [inference time](LoopWaver_model/LoopWeaver.py), the planner drafts and revises a complete hierarchical plan based on the prompt and its constraints, then passes the revised plan directly to the generator. The generator uses the prompt, the full plan, and the corresponding sub-plan to write each segment. It can generate segments concurrently and returns them in plan order.
 
 ## Implementation
 
