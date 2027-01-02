@@ -1,11 +1,41 @@
 import json
 import logging
 import re
-from llms.llms import async_call_llm
+from llms.llms import ModelConfigError, async_call_llm
 from json_repair import repair_json
 import asyncio
 
 class PlanningAgent:
+    @staticmethod
+    async def _request_plan(model, prompt, semaphore, key):
+        """Bound both LLM failures and malformed replies for each planning stage."""
+        max_attempts = 3
+        for attempt in range(1, max_attempts + 1):
+            try:
+                async with semaphore:
+                    response = await async_call_llm(model, prompt, role="plan")
+            except ModelConfigError:
+                raise
+            except Exception as exc:
+                logging.warning("%s request %d/%d failed: %s", key, attempt, max_attempts, exc)
+                if attempt < max_attempts:
+                    await asyncio.sleep(attempt)
+                continue
+
+            try:
+                match = re.search(r"\{.*\}", repair_json(response), re.DOTALL)
+                if not match:
+                    raise ValueError("no JSON object")
+                plan = json.loads(match.group()).get(key)
+                if not isinstance(plan, list) or not plan:
+                    raise ValueError(f"missing or empty {key}")
+                return plan
+            except (ValueError, TypeError) as exc:
+                logging.warning("Invalid %s response %d/%d: %s", key, attempt, max_attempts, exc)
+
+        logging.error("No valid %s after %d attempts", key, max_attempts)
+        return []
+
     @staticmethod
     async def async_create_hierarchy(model, example, semaphore):
         if example["type"] == "Week":
@@ -65,42 +95,10 @@ Return your analysis and plan in ONLY this exact json format:
 }}"""
         
         print(plan_prompt)
-        trial = 0
-        while True:
-            logging.info(f"Creating initial plan")
+        example["weekly_plan"] = await PlanningAgent._request_plan(model, plan_prompt, semaphore, "weekly_plan")
+        if not example["weekly_plan"]:
+            return example
 
-            try:
-                async with semaphore:
-                    response = await async_call_llm(model, plan_prompt)
-
-                # repair the json string
-                response = repair_json(response)    
-                print(response)
-            except Exception as e:
-                logging.error(f"Error processing example: {e}")
-                trial += 1
-                if trial >= 3:
-                    logging.error(f"Failed to process example after 3 attempts. Skipping.")
-                    break
-                await asyncio.sleep(1 * trial)  # Exponential backoff
-                logging.error(f"Trying again.")
-
-            match = re.search(r"\{.*\}", response, re.DOTALL)
-            if match:
-                try:
-                    response = dict(json.loads(match.group(0)))
-                except json.JSONDecodeError:
-                    trial += 1
-                    logging.error(f"Failed to parse response. Trying again.")
-                    continue
-
-                example["weekly_plan"] = response["weekly_plan"]
-                break
-            else:
-                trial += 1
-                logging.error(f"Failed to parse response. Trying again.")
-
-        # Revise the plan
         revise_prompt = f"""
 You are an expert writer, and your task is to revise a weekly plan containing 52 weeks.
 Current weekly plan:
@@ -126,40 +124,9 @@ Return your analysis and revised plan in ONLY this exact json format:
 
         print(revise_prompt)
 
-        trial = 0
-        while True:
-            logging.info(f"Revising plan")
-
-            try:
-                async with semaphore:
-                    response = await async_call_llm(model, revise_prompt)
-
-                # repair the json string
-                response = repair_json(response)
-                print(response)
-            except Exception as e:
-                logging.error(f"Error processing example: {e}")
-                trial += 1
-                if trial >= 3:
-                    logging.error(f"Failed to process example after 3 attempts. Skipping.")
-                    break
-                await asyncio.sleep(1 * trial)  # Exponential backoff
-                logging.error(f"Trying again.")
-
-            match = re.search(r"\{.*\}", response, re.DOTALL)
-            if match:
-                try:
-                    response = dict(json.loads(match.group(0)))
-                except json.JSONDecodeError:
-                    trial += 1
-                    logging.error(f"Failed to parse response. Trying again.")
-                    continue
-
-                example["weekly_plan"] = response["revised_weekly_plan"]
-                break
-            else:
-                trial += 1
-                logging.error(f"Failed to parse response. Trying again.")
+        revised = await PlanningAgent._request_plan(model, revise_prompt, semaphore, "revised_weekly_plan")
+        if revised:
+            example["weekly_plan"] = revised
 
         return example
 
@@ -211,52 +178,9 @@ Return your analysis and plan in ONLY the following exact JSON format:
 }}"""
 
         print(plan_prompt)
-        trial = 0
-        while True:
-            logging.info("Creating initial floor plan")
-            try:
-                async with semaphore:
-                    response = await async_call_llm(model, plan_prompt)
-
-                # repair the json string
-                response = repair_json(response)
-                print(response)
-            except Exception as e:
-                logging.error(f"Error processing example: {e}")
-                trial += 1
-                if trial >= 3:
-                    logging.error("Failed to process example after 3 attempts. Skipping.")
-                    break
-                await asyncio.sleep(1 * trial)  # Exponential backoff
-                logging.error("Trying again.")
-                continue
-
-            match = re.search(r"\{.*\}", response, re.DOTALL)
-            if match:
-                try:
-                    response_dict = json.loads(match.group(0))
-                except json.JSONDecodeError:
-                    trial += 1
-                    logging.error("Failed to parse response as JSON. Trying again.")
-                    if trial >= 3:
-                        break
-                    continue
-
-                if "floor_plan" in response_dict:
-                    example["floor_plan"] = response_dict["floor_plan"]
-                else:
-                    logging.error("JSON does not contain 'floor_plan'. Trying again.")
-                    trial += 1
-                    if trial >= 3:
-                        break
-                    continue
-
-                break
-            else:
-                trial += 1
-                logging.error("Failed to find JSON in the response. Trying again.")
-                if trial >= 3:
-                    break
+        example["floor_plan"] = await PlanningAgent._request_plan(model, plan_prompt, semaphore, "floor_plan")
+        if not example["floor_plan"]:
+            return example
 
         revise_prompt = f"""
 You are an expert architect. You have a skyscraper floor plan as follows:
@@ -283,52 +207,9 @@ Return your analysis and the final revised plan in ONLY this exact JSON format:
 """
 
         print(revise_prompt)
-        trial = 0
-        while True:
-            logging.info("Revising floor plan")
-            try:
-                async with semaphore:
-                    response = await async_call_llm(model, revise_prompt)
-
-                # repair the json string
-                response = repair_json(response)
-                print(response)
-            except Exception as e:
-                logging.error(f"Error processing example: {e}")
-                trial += 1
-                if trial >= 3:
-                    logging.error("Failed to process example after 3 attempts. Skipping.")
-                    break
-                await asyncio.sleep(1 * trial)  # Exponential backoff
-                logging.error("Trying again.")
-                continue
-
-            match = re.search(r"\{.*\}", response, re.DOTALL)
-            if match:
-                try:
-                    response_dict = json.loads(match.group(0))
-                except json.JSONDecodeError:
-                    trial += 1
-                    logging.error("Failed to parse response as JSON. Trying again.")
-                    if trial >= 3:
-                        break
-                    continue
-
-                if "revised_floor_plan" in response_dict:
-                    example["floor_plan"] = response_dict["revised_floor_plan"]
-                else:
-                    logging.error("JSON does not contain 'revised_floor_plan'. Trying again.")
-                    trial += 1
-                    if trial >= 3:
-                        break
-                    continue
-
-                break
-            else:
-                trial += 1
-                logging.error("Failed to find JSON in the response. Trying again.")
-                if trial >= 3:
-                    break
+        revised = await PlanningAgent._request_plan(model, revise_prompt, semaphore, "revised_floor_plan")
+        if revised:
+            example["floor_plan"] = revised
 
         return example
     
@@ -378,43 +259,10 @@ Return your analysis and plan in ONLY this exact json format:
 }}"""
         
         print(f"Input Prompt: {plan_prompt}")
-        
-        trial = 0
-        while True:
-            logging.info(f"Creating initial plan")
+        example["weekly_plan"] = await PlanningAgent._request_plan(model, plan_prompt, semaphore, "weekly_plan")
+        if not example["weekly_plan"]:
+            return example
 
-            try:
-                async with semaphore:
-                    response = await async_call_llm(model, plan_prompt)
-
-                # repair the json string
-                response = repair_json(response)    
-                print(response)
-            except Exception as e:
-                logging.error(f"Error processing example: {e}")
-                trial += 1
-                if trial >= 3:
-                    logging.error(f"Failed to process example after 3 attempts. Skipping.")
-                    break
-                await asyncio.sleep(1 * trial)  # Exponential backoff
-                logging.error(f"Trying again.")
-
-            match = re.search(r"\{.*\}", response, re.DOTALL)
-            if match:
-                try:
-                    response = dict(json.loads(match.group(0)))
-                except json.JSONDecodeError:
-                    trial += 1
-                    logging.error(f"Failed to parse response. Trying again.")
-                    continue
-
-                example["weekly_plan"] = response["weekly_plan"]
-                break
-            else:
-                trial += 1
-                logging.error(f"Failed to parse response. Trying again.")
-
-        # Revise the plan
         revise_prompt = f"""
 You are an expert writer, and your task is to revise a weekly plan containing 52 weeks.
 Current weekly plan:
@@ -440,40 +288,9 @@ Return your analysis and revised plan in ONLY this exact json format:
 
         print(f"Input Prompt: {revise_prompt}")
 
-        trial = 0
-        while True:
-            logging.info(f"Revising plan")
-
-            try:
-                async with semaphore:
-                    response = await async_call_llm(model, revise_prompt)
-
-                # repair the json string
-                response = repair_json(response)
-                print(response)
-            except Exception as e:
-                logging.error(f"Error processing example: {e}")
-                trial += 1
-                if trial >= 3:
-                    logging.error(f"Failed to process example after 3 attempts. Skipping.")
-                    break
-                await asyncio.sleep(1 * trial)  # Exponential backoff
-                logging.error(f"Trying again.")
-
-            match = re.search(r"\{.*\}", response, re.DOTALL)
-            if match:
-                try:
-                    response = dict(json.loads(match.group(0)))
-                except json.JSONDecodeError:
-                    trial += 1
-                    logging.error(f"Failed to parse response. Trying again.")
-                    continue
-
-                example["weekly_plan"] = response["revised_weekly_plan"]
-                break
-            else:
-                trial += 1
-                logging.error(f"Failed to parse response. Trying again.")
+        revised = await PlanningAgent._request_plan(model, revise_prompt, semaphore, "revised_weekly_plan")
+        if revised:
+            example["weekly_plan"] = revised
 
         return example
 
@@ -481,7 +298,8 @@ Return your analysis and revised plan in ONLY this exact json format:
     @staticmethod
     async def async_create_block_plan(model, example, semaphore):
         plan_prompt = f"""
-You are an expert designer, and your task is to write a plan for designing a city with 10x10 block grid, numbered from 1 to 100.
+You are an urban planner. Design all 100 blocks of a city on a 10x10 grid.
+Use zero-based coordinates (x, y) and number each block as 10 * y + x + 1.
 User requirements:
 {example['prompt']}
 
@@ -491,90 +309,43 @@ Here is an example of the output format:
     "analysis": "",
     "special_blocks": [
         {{
-            "special_use": "library use"
-            "block_number": "Block 10 (0, 1)",
+            "special_use": "library use",
+            "block_number": "Block 11 (0, 1)"
         }}
-        ...
     ],
     "block_plan": [
         {{
             "block_id": "Block 1 (0, 0)",
-            "use": "The primary lobby and reception area of the skyscraper"
+            "use": "Central civic plaza and transit hub"
         }}
-        ...
     ]
 }}
 
+Include one entry per block in "block_plan" and follow the assignments in "special_blocks".
 Return your analysis and plan in ONLY the following exact JSON format:
 {{
     "analysis": "",
     "special_blocks": [
         {{
-            "special_use": "special use"
-            "block_number": "block number",
-        }},
-        ...
+            "special_use": "special use",
+            "block_number": "block number"
+        }}
     ],
-    # Strictly follow the special_blocks for specific blocks
     "block_plan": [
         {{
             "block_id": "Block 1 (0, 0)",
-            "use": "The primary lobby and reception area of the skyscraper"
-        }},
-        ...
+            "use": "Central civic plaza and transit hub"
+        }}
     ]
 }}"""
 
         print(plan_prompt)
-        trial = 0
-        while True:
-            logging.info("Creating initial block plan")
-            try:
-                async with semaphore:
-                    response = await async_call_llm(model, plan_prompt)
-
-                # repair the json string
-                response = repair_json(response)
-                print(response)
-            except Exception as e:
-                logging.error(f"Error processing example: {e}")
-                trial += 1
-                if trial >= 3:
-                    logging.error("Failed to process example after 3 attempts. Skipping.")
-                    break
-                await asyncio.sleep(1 * trial)  # Exponential backoff
-                logging.error("Trying again.")
-                continue
-
-            match = re.search(r"\{.*\}", response, re.DOTALL)
-            if match:
-                try:
-                    response_dict = json.loads(match.group(0))
-                except json.JSONDecodeError:
-                    trial += 1
-                    logging.error("Failed to parse response as JSON. Trying again.")
-                    if trial >= 3:
-                        break
-                    continue
-
-                if "block_plan" in response_dict:
-                    example["block_plan"] = response_dict["block_plan"]
-                else:
-                    logging.error("JSON does not contain 'block_plan'. Trying again.")
-                    trial += 1
-                    if trial >= 3:
-                        break
-                    continue
-
-                break
-            else:
-                trial += 1
-                logging.error("Failed to find JSON in the response. Trying again.")
-                if trial >= 3:
-                    break
+        example["block_plan"] = await PlanningAgent._request_plan(model, plan_prompt, semaphore, "block_plan")
+        if not example["block_plan"]:
+            return example
 
         revise_prompt = f"""
-You are an expert architect. You have a skyscraper block plan as follows:
+You are an urban planner. Review the following city block plan.
 {example['block_plan']}
 
 Now, please revise this block plan based on the user's requirements again:
@@ -582,7 +353,7 @@ Now, please revise this block plan based on the user's requirements again:
 
 Think step by step:
 - If any details are incorrect, missing, or inconsistent, correct them.
-- block assignments should align strictly with the user's requirements.
+- Include all 100 blocks and align their assignments with the user's requirements.
 
 Return your analysis and the final revised plan in ONLY this exact JSON format:
 {{
@@ -590,60 +361,15 @@ Return your analysis and the final revised plan in ONLY this exact JSON format:
     "revised_block_plan": [
         {{
             "block_id": "Block 1 (0, 0)",
-            "use": "The primary lobby and reception area of the skyscraper"
-        }},
-        ...
+            "use": "Central civic plaza and transit hub"
+        }}
     ]
 }}
 """
 
         print(revise_prompt)
-        trial = 0
-        while True:
-            logging.info("Revising block plan")
-            try:
-                async with semaphore:
-                    response = await async_call_llm(model, revise_prompt)
-
-                # repair the json string
-                response = repair_json(response)
-                print(response)
-            except Exception as e:
-                logging.error(f"Error processing example: {e}")
-                trial += 1
-                if trial >= 3:
-                    logging.error("Failed to process example after 3 attempts. Skipping.")
-                    break
-                await asyncio.sleep(1 * trial)  # Exponential backoff
-                logging.error("Trying again.")
-                continue
-
-            match = re.search(r"\{.*\}", response, re.DOTALL)
-            if match:
-                try:
-                    response_dict = json.loads(match.group(0))
-                except json.JSONDecodeError:
-                    trial += 1
-                    logging.error("Failed to parse response as JSON. Trying again.")
-                    if trial >= 3:
-                        break
-                    continue
-
-                if "revised_block_plan" in response_dict:
-                    example["block_plan"] = response_dict["revised_block_plan"]
-                else:
-                    logging.error("JSON does not contain 'revised_block_plan'. Trying again.")
-                    trial += 1
-                    if trial >= 3:
-                        break
-                    continue
-
-                break
-            else:
-                trial += 1
-                logging.error("Failed to find JSON in the response. Trying again.")
-                if trial >= 3:
-                    break
+        revised = await PlanningAgent._request_plan(model, revise_prompt, semaphore, "revised_block_plan")
+        if revised:
+            example["block_plan"] = revised
 
         return example
-    

@@ -2,6 +2,12 @@
 
 Official resources of "LoopWeaver: Weaving Feedback Loops into Hierarchical Generation under Constraints". Yifan Zhu, Guanting Chen, Bing Wei, Haoran Luo. **NeurIPS 2026**.
 
+> **Audit & Reproducibility Notes**
+> - **Independent Two-Stage Initialization**: In the reported experiments and `train_pipeline.sh`, the planning DPO and generation DPO stages initialize independently from `BASE_MODEL_PATH` (coupled via the shared deterministic reward and feed-forward inference rather than chaining merged weights). `Generation_Module/merge_lora_model.py` saves the tokenizer alongside merged weights.
+> - **Evaluation Protocol**: Reported `mean ± std` values reflect three repeated judge evaluation runs over a single generation run (evaluator variability). `evaluation/eval_quality.py` excludes both empty and completion/start-marker-only outputs (including repeated markers, logged in `excluded_records[].reason`) and outputs strict full-set scores. In `evaluation/Constraont_Acc/common.py`, `LOOPWEAVER_ENFORCE_BOUNDS=1` (default) filters 6 out-of-range Menu Week keys (W53–W55 across test IDs 343, 380, 385, 397; 6,316 in-range checks vs. 6,322 raw checks) and falls back to task-type limits (`52`/`100`) if `number` is absent; online evaluation and offline audit share the same strict `parse_yes_no()` parser.
+> - **Explicit Role Routing, Budgets, and Control Flow**: `llms/llms.py` explicitly routes `role="base" | "plan" | "gen" | "filter"` calls (passed by `BaselineGen.py`, `PlanningAgent.py`, `GenerationAgent.py`, and `FilterAgent.py`) via independent `LOOPWEAVER_{BASE,PLAN,GEN,FILTER}_{API_BASE,API_KEY,MODEL_ID}` and `LOOPWEAVER_{BASE,PLAN,GEN_SEGMENT,FILTER}_MAX_TOKENS` settings (not silently overridden by `LOOPWEAVER_API_MODEL_ID` when `role` is explicit). `GenerationAgent.py` exits the Floor retry loop on parse success (`break`), initializes `length_requirement` outside the loop, and bounds diary length refinement (`LOOPWEAVER_MAX_REFINE_ITERS=3`); logged Floor runtimes in the paper reflect pre-fix measured runs.
+> - **Training & Reward Implementation**: (1) `Planning_Module/DPOTrainer.py` builds prompts strictly from `(type, prompt)` without injecting `chosen` and passes `max_length`/`max_prompt_length` to `DPOConfig`; (2) `Generation_Module/DPOTrainer.py` strips `reward`/`advantage` metadata via an explicit target whitelist and uses segment-generation instructions; (3) `RewardAgent.py` supports both single-integer and hyphenated block-range keys (with or without explicit coordinates); and (4) diary birthday partial credit is strictly scoped to the matching week and specific member identifier. Final benchmark evaluation uses the independent evaluator in `evaluation/`.
+
 ## Overview
 
 <div align="center">
@@ -31,6 +37,24 @@ pip install -r requirements.txt
 
 Start a vLLM server serving the base (or trained) model before running inference or data-generation steps.
 
+### Model routing
+
+[llms.py](llms/llms.py) selects the vLLM deployment independently for each role.
+
+| Role | Caller | Served model ID |
+|---|---|---|
+| `base` | Direct generation (`--model`) | `LOOPWEAVER_BASE_MODEL_ID` |
+| `plan` | Planning (`--plan_model`) | `LOOPWEAVER_PLAN_MODEL_ID` |
+| `gen` | Generation (`--gen_model`) | `LOOPWEAVER_GEN_MODEL_ID` |
+| `filter` | Offline feasibility filtering | `LOOPWEAVER_FILTER_MODEL_ID` |
+
+1. A role's model ID takes precedence over a short alias such as `Qwen2.5-7B-Instruct`. A caller value containing a path separator or starting with `.` specifies a checkpoint. If it differs from the role's model ID after path normalization, the call raises `ValueError`. Unset the role's ID, match it to the checkpoint, or set `LOOPWEAVER_ALLOW_MODEL_ALIAS=1` to deliberately use the role's ID.
+2. Without a role-specific ID, the caller's checkpoint path passes through unchanged. For known aliases, explicit roles use the built-in mapping. Only calls that omit the role consult `LOOPWEAVER_API_MODEL_ID` before that mapping, after checking the inferred `plan` or `gen` role's ID.
+
+Each role's `LOOPWEAVER_{ROLE}_API_BASE` and `LOOPWEAVER_{ROLE}_API_KEY` take precedence over `LOOPWEAVER_API_BASE` and `LOOPWEAVER_API_KEY`, respectively. The defaults are `http://127.0.0.1:8004/v1` and `EMPTY`. The `gpt-4o-mini` client uses separate `GPT4O_*` settings.
+
+Table 3(b) uses a `Llama-3.1-8B-Instruct` deployment. The default in [train_pipeline.sh](train_pipeline.sh) is a separate `Qwen2.5-7B-Instruct` deployment. To reproduce Table 3(b), configure the model name, base checkpoint and serving endpoints for the Llama run.
+
 ### Training
 
 Generate the preference data locally from [400 seed prompts](datasets/seed/data.json). The training script samples plans twice from this pool and writes the results to separate directories. Each pass produces its own filtered plans, rewards and preference pairs. The generation stage uses the corresponding pass's plans.
@@ -40,11 +64,11 @@ Generate the preference data locally from [400 seed prompts](datasets/seed/data.
 | `train` | `--train_data_path` | Update the model on the generated preference pairs. |
 | `dev` | `--eval_data_path` | Supply a second set of pairs for diagnostics on the same prompts. |
 
-The two passes can produce identical outputs or pairs. A dev metric measures performance on familiar prompts and cannot establish generalization to unseen prompts. Use [the benchmark](datasets/test/data.json) for evaluation.
+Periodic evaluation is off by default. Set --evaluation_strategy steps on the trainer to enable it. The two passes can produce identical outputs or pairs. A dev metric measures performance on familiar prompts and cannot establish generalization to unseen prompts. Use [the benchmark](datasets/test/data.json) for evaluation.
 
 #### DPO training settings
 
-For new runs, both [planning](Planning_Module/DPOTrainer.py) and [generation](Generation_Module/DPOTrainer.py) default to the hyperparameters listed in Appendix G.1. The pipeline inherits these defaults. Both stages use AdamW, learning rate `5e-6`, DPO beta `0.1`, label smoothing `0.05`, LoRA alpha `32` and bfloat16.
+For new runs, both [planning](Planning_Module/DPOTrainer.py) and [generation](Generation_Module/DPOTrainer.py) default to the updated trainer settings in the first column below (whereas Appendix G.1 Tables 5–6 document the archived Qwen2.5-7B run settings in the two right-hand columns). Both stages use AdamW, learning rate `5e-6`, DPO beta `0.1`, label smoothing `0.05`, LoRA alpha `32` and bfloat16.
 
 | Trainer argument | Default for both stages | Archived 7B planning | Archived 7B generation |
 |---|---:|---:|---:|
@@ -62,7 +86,7 @@ The [previous pipeline](https://github.com/cgtaa-cmyk/LoopWeaver/blob/18fc57ef2e
 
 #### Run the pipeline
 
-Set `MODEL_NAME`, `BASE_MODEL_PATH`, `GPU_PLAN` and `GPU_GEN` in [train_pipeline.sh](train_pipeline.sh). Start the model server, then run these commands from the repository root.
+Export or set `MODEL_NAME`, `BASE_MODEL_PATH`, `GPU_PLAN` and `GPU_GEN` in [train_pipeline.sh](train_pipeline.sh). Start the model server, then run these commands from the repository root.
 
 ```bash
 export SEED_DATA="$PWD/datasets/seed/data.json"
@@ -78,7 +102,7 @@ bash train_pipeline.sh planning
 bash train_pipeline.sh generation
 ```
 
-Choose a fresh `OUT` for each new run. The script refuses to overwrite a stage directory because the intermediate checkpoints use example indices. The generation stage requires both sets of planning results from the same run.
+Choose a fresh `OUT` for each new run. The script refuses to overwrite a stage directory to keep intermediate files from different runs separate. The generation stage requires both sets of planning results from the same run.
 
 #### How the pairs are generated
 
@@ -188,3 +212,34 @@ python evaluation/eval_quality.py --methods loopweaver \
 ```
 
 The judge scores Narrative Continuity, Entity & Memory Persistence, Temporal Groundedness and Affective Consistency at temperature 0. Each score is converted to a 0–100 scale via `(score - 1) * 25`. The script saves per-response scores and prints their means. Failed requests may be retried, with only one successful judgment counted per response.
+
+## Replaying a run with this revision
+
+The included generators implement Base and LoopWeaver. For the planning ablation, pass a trained planning checkpoint and a base generator to main.py. For the generation ablation, reverse those roles. For Full, use both trained checkpoints. The ablation evaluators read saved responses. External CogWriter and LongWriter generators, historical judge logs and checkpoint manifests are outside this package.
+
+### Input and output integrity
+
+* Before a cache lookup, the pipeline validates the routes used by the selected mode. Configure served IDs explicitly for local deployments. Built-in paths under /path/to are examples. For GPT-4o-mini generation set GPT4O_BASE_URL and GPT4O_API_KEY.
+* Inference caches depend on the complete input and routing settings including the requested and served models, endpoint, budgets and refinement settings. For a new run, new credentials or changed weights served under an unchanged ID, use a fresh directory. Empty outputs and failed units remain in the output for accounting. Their audit copies go to the failures subdirectory and cannot be resumed as successes. Keep the original full run when reporting results.
+* When saving or resuming a LoopWeaver response, the input task and unit count determine the required plan and IDs. Every requested unit must have a successful status and a nonempty generated body for that task. The check rejects conflicting metadata, duplicate or missing IDs, and heading-only or marker-only bodies. Direct Base responses do not require a plan.
+* Missing, conflicting, repeated or out-of-bounds plan identifiers fail validation. A generated ID must agree with the plan if present. The id_source field distinguishes plan and plan_and_response. Both evaluators reject empty, heading-only and marker-only prose. A baseline continuation is assigned to unit 1 only when the prompt supplies its heading, the raw split agrees, a body precedes an explicit unit 2 with text and no explicit unit 1 is present. This is a heuristic. Inspect first_unit_source alongside the unmodified response.
+* Scoring uses stored keys. A prompt can mention several events under one key. In particular, 14 named menu events across 13 prompts lack a separate Once check. Block IDs are 10y+x+1 for zero-based (x,y). Range wording and column intervals can differ from the stored grid direction. Keep the check keys fixed for comparisons.
+* Raw coverage uses 6,322 scheduled checks. To request that scope, set LOOPWEAVER_ENFORCE_BOUNDS=0 before collecting judgments. The default legal scope has 6,316 checks. A legal export cannot recover the missing out-of-range judgments. A matched, unparseable answer counts as a judged failure. With no valid quality responses, conditional quality is undefined and strict quality is zero for a nonempty test set.
+
+### Offline audit commands
+
+Save each evaluation in a fresh file. Use one fixed output file for the three judging runs. Keep the quality summary alongside its score file. Example commands for saved LoopWeaver runs are below.
+
+    python scripts/audit_s01_quality.py --method-key loopweaver --total-n 400 --require-three-runs --runs q1.json q2.json q3.json
+    python scripts/audit_s05_coverage.py --method-key loopweaver --judgments a1.json a2.json a3.json
+    python -B -m unittest discover -s tests -v
+
+Native reports record a unique run_id and digests of the input and judging settings. A repeated ID, input change, protocol change or mixture of traced and legacy runs is rejected. The ID identifies a local invocation. It cannot authenticate an external service or historical results. Equal scores alone are permitted. For legacy logs retain the original task records. Quality rows without a wrapper require --method-key. Every row ID must be scored or explicitly excluded. For legacy check lists use --scope raw or --scope legal and identify the method with --method-key. The quality option --method is only a display label.
+
+### Training checks
+
+* The filter isolates failed and conflicting decisions, including contradictory legacy values. The minimum reward gaps are 0.2 for planning and 0.5 for generation. The comparison is inclusive with an absolute tolerance of 1e-15 for subtraction round-off. Equal scores never form a pair. Stored scores are unchanged.
+* The planning exporter and training loader preserve distinct event names, labels and details. They exclude empty, heading-only, marker-only and identical targets. The loader validates both training and development files, including detailed pairs. Re-export planning pairs from the saved reward records to recover fields omitted by an older exporter.
+* Generation exports structured pairs. Generation ranks once and counts constructed pairs before removing failed, missing, marker-only and identical targets. It logs each reason and the retained total. Re-export older plan-only targets from the original reward records before generation training.
+* The trainers log pre-truncation token counts for each split. The planning defaults are 1,256 prompt tokens and 1,270 total, with an optional --max_passage_length for completions. Generation defaults are 512 prompt, 1,536 completion and 2,048 total. The counts describe potential overflows under the selected tokenizer. Review them before interpreting training results. The limits are passed to TRL and can truncate inputs. Set them explicitly for the intended context and record the settings.
+* For reproducibility, retain the input, checkpoint IDs, service configuration excluding keys, all generated responses, judgment files, exclusions, pair counts and training arguments. Report changed protocols as separate runs.

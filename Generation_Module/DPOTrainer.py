@@ -1,19 +1,12 @@
-import torch
-from transformers import (AutoModelForCausalLM, AutoTokenizer, Trainer,
-                          PreTrainedModel,AutoConfig)
+from dataclasses import dataclass, field
 from functools import partial
 import logging
-import json
-from trl import DPOTrainer, DPOConfig
-import transformers
-from dataclasses import dataclass, field
-from typing import Dict, Optional
-from datasets import load_dataset, Dataset
-import torch
-import transformers
-import torch.nn as nn
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple, Union
-from peft import LoraConfig, TaskType
+from typing import Optional
+
+if __package__:
+    from .generation_pairs import load_and_process_json, sanitize_generation_target
+else:
+    from generation_pairs import load_and_process_json, sanitize_generation_target
 
 logger = logging.getLogger(__name__)
 
@@ -49,12 +42,12 @@ class TrainingArguments:
     save_steps : int = field(default=1000)
     eval_steps : int = field(default=200)
     per_device_train_batch_size: int = field(default=1)
-    evaluation_strategy: str = field(default='steps')
+    evaluation_strategy: str = field(default='no')
     logging_steps : int = field(default=10)
     logging_dir : str = field(default=None)
     bf16 : bool = field(default=True)
     fp16 : bool = field(default=False)
-    # Appendix G.1 defaults for new runs.
+    # Defaults for new runs. Appendix G.1 describes the archived setup.
     num_train_epochs: int = field(default=3)
     lora_rank: int = field(default=16)
     lora_dropout: float = field(default=0.05)
@@ -68,7 +61,9 @@ def load_model_and_tokenizer(
     bf16: bool = False,
     fp16: bool = False,
 ):
-    """load model and tokenizer"""
+    """Load the model only after validating the training split."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     assert not (bf16 and fp16), "bf16 or fp16, not both"
     if bf16:
@@ -87,26 +82,27 @@ def load_model_and_tokenizer(
     tokenizer.pad_token = tokenizer.eos_token
     return model, tokenizer
 
+
 def preprocessing(example, args, tokenizer):
-    """Preprocessing function - ensure data types are consistent."""
+    """Build generation-level DPO prompt aligned with segment generation."""
     one_item = {}
 
     plan_type = example.get("type", "")
 
     if plan_type == "Week":
-        instruction = "Create a weekly plan based on the following requirements:"
+        instruction = "Write a coherent weekly diary segment satisfying the following requirements:"
     elif plan_type == "Floor":
-        instruction = "Design a floor plan based on the following requirements:"
+        instruction = "Write a detailed skyscraper floor segment satisfying the following requirements:"
     elif plan_type == "Menu Week" or plan_type == "Menu":
-        instruction = "Create a weekly menu plan based on the following requirements:"
+        instruction = "Write a detailed weekly menu segment satisfying the following requirements:"
     elif plan_type == "Block":
-        instruction = "Design a city block plan based on the following requirements:"
+        instruction = "Write a detailed city block segment satisfying the following requirements:"
     else:
-        instruction = "Create a detailed plan based on the following requirements:"
+        instruction = "Write a detailed segment satisfying the following requirements:"
 
     prompt = example.get("prompt", "")
 
-    complete_prompt = f"{instruction}\n\n{prompt}\n\nPlease organize your plan with clear sections."
+    complete_prompt = f"{instruction}\n\n{prompt}\n\nGenerate the target segment cleanly without auxiliary scoring metadata."
 
     messages = [
         {"role": "user", "content": complete_prompt}
@@ -115,49 +111,16 @@ def preprocessing(example, args, tokenizer):
     prompt_text = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
 
     one_item["prompt"] = prompt_text
-    one_item["chosen"] = example.get("chosen", "")
-    one_item["rejected"] = example.get("rejected", "")
+    one_item["chosen"] = sanitize_generation_target(example.get("chosen", ""))
+    one_item["rejected"] = sanitize_generation_target(example.get("rejected", ""))
 
     return one_item
 
 
-def load_and_process_json(json_path):
-    """Load and process JSON data, ensuring data types are consistent."""
-    with open(json_path, 'r', encoding='utf-8') as f:
-        data = json.load(f)
-
-    processed_data = []
-    for item in data:
-        processed_item = {}
-
-        processed_item["prompt"] = str(item.get("prompt", ""))
-
-        if "chosen" in item:
-            if isinstance(item["chosen"], (dict, list)):
-                processed_item["chosen"] = json.dumps(item["chosen"], ensure_ascii=False)
-            else:
-                processed_item["chosen"] = str(item["chosen"])
-        else:
-            processed_item["chosen"] = ""
-
-        if "rejected" in item:
-            if isinstance(item["rejected"], (dict, list)):
-                processed_item["rejected"] = json.dumps(item["rejected"], ensure_ascii=False)
-            else:
-                processed_item["rejected"] = str(item["rejected"] or "")
-        else:
-            processed_item["rejected"] = ""
-
-        if "type" in item:
-            processed_item["type"] = str(item["type"])
-
-        processed_data.append(processed_item)
-
-    return processed_data
-
-
 if __name__ == "__main__":
-    parser = transformers.HfArgumentParser(
+    from transformers import HfArgumentParser
+
+    parser = HfArgumentParser(
         (ModelArguments, DataArguments, TrainingArguments)
     )
 
@@ -171,53 +134,28 @@ if __name__ == "__main__":
     logger.info("MODEL parameters %s", model_args)
     logger.info("DATA parameters %s", data_args)
 
+    train_data = load_and_process_json(data_args.train_data_path, split="train")
+    eval_data = load_and_process_json(data_args.eval_data_path, split="dev") if data_args.eval_data_path else []
+
+    from datasets import Dataset
+    from peft import LoraConfig, TaskType
+    from trl import DPOConfig, DPOTrainer
+
     model, tokenizer = load_model_and_tokenizer(
         model_path=model_args.model_name_or_path,
         bf16=training_args.bf16,
         fp16=training_args.fp16,
     )
 
-    def load_and_process_json(json_path):
-        """Load and process JSON data, ensuring data types are consistent."""
-        with open(json_path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-
-        processed_data = []
-        for item in data:
-            processed_item = {}
-
-            processed_item["prompt"] = str(item.get("prompt", ""))
-
-            if "chosen" in item:
-                if isinstance(item["chosen"], (dict, list)):
-                    processed_item["chosen"] = json.dumps(item["chosen"], ensure_ascii=False)
-                else:
-                    processed_item["chosen"] = str(item["chosen"])
-            else:
-                processed_item["chosen"] = ""
-
-            if "rejected" in item:
-                if isinstance(item["rejected"], (dict, list)):
-                    processed_item["rejected"] = json.dumps(item["rejected"], ensure_ascii=False)
-                else:
-                    processed_item["rejected"] = str(item["rejected"] or "")
-            else:
-                processed_item["rejected"] = ""
-
-            if "type" in item:
-                processed_item["type"] = str(item["type"])
-
-            processed_data.append(processed_item)
-
-        return processed_data
-
-    train_data = load_and_process_json(data_args.train_data_path)
     train_dataset = Dataset.from_list(train_data)
     train_dataset = train_dataset.map(partial(preprocessing, args=data_args, tokenizer=tokenizer))
 
-    eval_data = load_and_process_json(data_args.eval_data_path)
-    eval_dataset = Dataset.from_list(eval_data)
-    eval_dataset = eval_dataset.map(partial(preprocessing, args=data_args, tokenizer=tokenizer))
+    eval_dataset = None
+    if eval_data:
+        eval_dataset = Dataset.from_list(eval_data)
+        eval_dataset = eval_dataset.map(partial(preprocessing, args=data_args, tokenizer=tokenizer))
+    elif data_args.eval_data_path:
+        logger.warning("No usable generation dev pairs. Skipping diagnostics.")
 
     logger.info("Training data examples:")
     for i in range(min(2, len(train_dataset))):
@@ -226,6 +164,15 @@ if __name__ == "__main__":
         logger.info(f"Chosen: {train_dataset[i]['chosen'][:100]}...")
         if train_dataset[i]['rejected']:
             logger.info(f"Rejected: {train_dataset[i]['rejected'][:100]}...")
+
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from utils.length_audit import audit_lengths
+    for split, records in [("train", train_dataset), ("dev", eval_dataset)]:
+        if records is not None:
+            audit_lengths(split, records, tokenizer, data_args.max_prompt_length,
+                          data_args.max_length, data_args.max_response_length)
 
     dpo_config = DPOConfig(
         output_dir=training_args.output_dir,
@@ -243,6 +190,8 @@ if __name__ == "__main__":
         fp16=training_args.fp16,
         learning_rate=5e-6,
         logging_steps=training_args.logging_steps,
+        logging_dir=training_args.logging_dir,
+        eval_strategy=training_args.evaluation_strategy if eval_dataset is not None else "no",
         save_steps=training_args.save_steps,
         eval_steps=training_args.eval_steps,
         max_length=data_args.max_length,

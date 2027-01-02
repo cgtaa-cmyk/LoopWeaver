@@ -4,6 +4,9 @@ import re
 from rouge import Rouge
 from difflib import SequenceMatcher
 
+from evaluation.Constraont_Acc.common import parse_block_id, resolve_filter_decision
+
+
 class RolloutRewardAgent:
     """Compute rollout rewards for sub-plans that passed filtering, supporting multiple reward
     evaluation methods. Adapted to the planning_results.json structure, using
@@ -208,73 +211,28 @@ class RolloutRewardAgent:
     def _get_block_reward(block, example):
         """Scoring logic for block_plan."""
         reward = 0.0
-        block_id = block.get("block_id", "")
+        block_num = parse_block_id(block.get("block_id"))
         use = block.get("use", "")
 
-        if not block_id or not use:
+        if block_num is None or not use:
             return 0.0
 
-        coords_match = re.search(r'\((\d+),\s*(\d+)\)', block_id)
-        if coords_match:
-            x = int(coords_match.group(1))
-            y = int(coords_match.group(2))
+        for key in ("checks_once", "checks_range", "checks_periodic"):
+            for check, expected_use in example.get(key, {}).items():
+                span = re.fullmatch(r"\s*(\d+)\s*-\s*(\d+)\s*", str(check)) if key == "checks_range" else None
+                if span:
+                    matches = int(span.group(1)) <= block_num <= int(span.group(2))
+                else:
+                    matches = parse_block_id(check) == block_num
+                if matches:
+                    score = RolloutRewardAgent._soft_match(use, expected_use)
+                    if score > 0:
+                        reward += score
+                        break
 
-            for check_block, expected_use in example.get("checks_once", {}).items():
-                try:
-                    block_num = int(check_block)
-                    grid_size = 10
-                    check_x = (block_num - 1) % grid_size
-                    check_y = (block_num - 1) // grid_size
-
-                    if x == check_x and y == check_y:
-                        match_score = RolloutRewardAgent._soft_match(use, expected_use)
-                        if match_score > 0:
-                            reward += match_score
-                            break
-                except ValueError:
-                    coords_check = re.search(r'\((\d+),\s*(\d+)\)', check_block)
-                    if coords_check:
-                        check_x = int(coords_check.group(1))
-                        check_y = int(coords_check.group(2))
-                        if x == check_x and y == check_y:
-                            match_score = RolloutRewardAgent._soft_match(use, expected_use)
-                            if match_score > 0:
-                                reward += match_score
-                                break
-
-            for range_str, expected_use in example.get("checks_range", {}).items():
-                try:
-                    range_parts = range_str.split('-')
-                    if len(range_parts) == 2:
-                        start_block = int(range_parts[0])
-                        end_block = int(range_parts[1])
-
-                        block_num = y * grid_size + x + 1
-                        if start_block <= block_num <= end_block:
-                            match_score = RolloutRewardAgent._soft_match(use, expected_use)
-                            if match_score > 0:
-                                reward += match_score
-                                break
-                except ValueError:
-                    pass
-
-            for period_str, expected_use in example.get("checks_periodic", {}).items():
-                try:
-                    period_block = int(period_str)
-                    block_num = y * grid_size + x + 1
-
-                    if block_num == period_block:
-                        match_score = RolloutRewardAgent._soft_match(use, expected_use)
-                        if match_score > 0:
-                            reward += match_score
-                            break
-                except ValueError:
-                    pass
-
-            prompt = example.get("prompt", "")
-            if prompt and use:
-                relevance_score = RolloutRewardAgent._calculate_relevance(use, prompt)
-                reward += relevance_score * 0.5
+        prompt = example.get("prompt", "")
+        if prompt:
+            reward += RolloutRewardAgent._calculate_relevance(use, prompt) * 0.5
 
         return min(reward, 1.0)
 
@@ -401,17 +359,24 @@ class RolloutRewardAgent:
             try:
                 check_week_num = int(check_week)
 
-                if week_num and week_num == check_week_num:
+                if week_num is not None and week_num == check_week_num:
+                    expected_low = expected.lower()
+                    # Strict whole-word member verification before fuzzy matching (prevents father/mother or child_2/child_20 conflation).
+                    member_tokens = re.findall(r'\b(?:child_\d+|husband|wife|father|mother)\b', expected_low)
+                    if member_tokens and not all(re.search(r'\b' + re.escape(m) + r'\b', content) for m in member_tokens):
+                        continue
+
                     match_score = RolloutRewardAgent._soft_match(content, expected)
                     if match_score > 0:
                         reward += match_score
                         break
 
-                birthday_match = re.search(r'birthday', expected.lower())
-                if birthday_match and "birthday" in content:
-                    family_members = ["husband", "wife", "child", "father", "mother"]
-                    for member in family_members:
-                        if member in expected.lower() and member in content:
+                    # Partial birthday credit is strictly scoped to the matching week and verified member identifiers.
+                    if "birthday" in expected_low and "birthday" in content:
+                        if member_tokens:
+                            reward += 0.8
+                            break
+                        elif re.search(r'\bchild\b', expected_low) and re.search(r'\bchild\b', content):
                             reward += 0.8
                             break
             except ValueError:
@@ -512,8 +477,8 @@ class RolloutRewardAgent:
     @staticmethod
     def rollout_rewards(example):
         """Compute rollout rewards for valid sub-plans (synchronous version)."""
-        if not (example.get("is_valid") or example.get("filter_response", "").upper() == "YES"):
-            logging.info(f"Example {example.get('id', '')} skipped: not valid.")
+        if resolve_filter_decision(example) != "accept":
+            logging.info("Skipping example without a clear filter acceptance.")
             return example
 
         plan_key = None
@@ -565,14 +530,16 @@ class RolloutRewardAgent:
 
         plan = processed_plan
 
-        if rewards and all(r == 0 for r in rewards):
-            logging.info(f"All rewards are zero for {example.get('id', '')}, applying fallback rewards.")
-            fallback_rewards = RolloutRewardAgent._apply_fallback_rewards(plan, example)
-
-            for i, r in enumerate(fallback_rewards):
-                if i < len(plan):
-                    plan[i]["reward"] = r
-                    rewards[i] = r
+        using_fallback = bool(rewards and all(r == 0 for r in rewards))
+        if using_fallback:
+            # Invalid block IDs cannot earn fallback credit for length or keywords.
+            eligible = [i for i, step in enumerate(plan)
+                        if "block_plan" not in plan_key or parse_block_id(step.get("block_id")) is not None]
+            using_fallback = bool(eligible)
+            fallback_rewards = RolloutRewardAgent._apply_fallback_rewards([plan[i] for i in eligible], example)
+            for i, r in zip(eligible, fallback_rewards):
+                plan[i]["reward"] = r
+                rewards[i] = r
 
         if not rewards:
             return example
@@ -587,11 +554,12 @@ class RolloutRewardAgent:
         example["min_reward_steps"] = min_steps
 
         rewards_np = np.array(rewards, dtype=np.float32)
-        mean = rewards_np.mean()
-        std = rewards_np.std() if rewards_np.std() > 1e-6 else 1.0
+        mean = float(rewards_np.mean())
+        raw_std = float(rewards_np.std())
+        norm_denom = raw_std if raw_std > 1e-6 else 1.0
 
         for step in plan:
-            step["advantage"] = float((step.get("reward", 0) - mean) / std)
+            step["advantage"] = float((step.get("reward", 0) - mean) / norm_denom)
 
         if plan_key.startswith("filtered_"):
             if isinstance(example[plan_key], dict) and "original_plan" in example[plan_key]:
@@ -602,13 +570,15 @@ class RolloutRewardAgent:
             example[plan_key] = plan
 
         example["reward_stats"] = {
-            "mean": float(mean),
-            "std": float(std),
+            "mean": mean,
+            "raw_std": raw_std,
+            "std": raw_std,
+            "norm_denom": norm_denom,
             "max": float(max_reward),
             "min": float(min_reward),
             "positive_rewards": sum(1 for r in rewards if r > 0),
             "total_steps": len(rewards),
-            "using_fallback": all(r == 0 for r in rewards)
+            "using_fallback": using_fallback,
         }
 
         return example

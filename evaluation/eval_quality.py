@@ -11,7 +11,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "Constraont_Acc"))
-from common import SAMPLE_PATHS, load_rows
+from common import SAMPLE_PATHS, audit_identity, classify_exclusion, load_rows
 
 RUBRIC = HERE / "Text_Quality" / "judge.txt"
 ENDPOINT = os.environ.get("JUDGE_ENDPOINT", "").strip()
@@ -115,26 +115,67 @@ def main():
         if args.limit:
             rows = rows[: args.limit]
 
+        if not rows:
+            ap.error(f"{method}: empty evaluation sample")
+        identity = audit_identity(rows, ["quality-v5", MODEL, TEMPERATURE, MAX_TOKENS, rubric])
         per_prompt = []
-        for row in rows:
-            payload = request_payload(rubric, row["prompt"], row["final_text"])
-            per_prompt.append(to_row(judge_one(payload, key)))
+        excluded_records = []
+        for idx, row in enumerate(rows):
+            final_text = row.get("final_text", "")
+            excl_reason = classify_exclusion(final_text)
+            if excl_reason is not None:
+                excluded_records.append({"row_index": idx, "reason": excl_reason})
+                continue
+            payload = request_payload(rubric, row["prompt"], final_text)
+            scored = to_row(judge_one(payload, key))
+            scored["row_index"] = idx
+            scored["run_id"] = identity["run_id"]
+            per_prompt.append(scored)
         all_scores[method] = per_prompt
 
         cols = list(DIMS) + ["Overall"]
-        mean = {c: round(statistics.mean(r[c] for r in per_prompt), 2) for c in cols}
-        report[method] = {"n": len(rows), "mean": mean}
-        print(f"[{method}] done: n={len(rows)}", file=sys.stderr, flush=True)
+        total_n = len(rows)
+        valid_n = len(per_prompt)
+        empty_n = sum(1 for r in excluded_records if r["reason"] == "empty")
+        marker_only_n = sum(1 for r in excluded_records if r["reason"] == "completion_marker_only")
+        cond_mean = (
+            {c: round(statistics.mean(r[c] for r in per_prompt), 2) for c in cols}
+            if valid_n else {c: None for c in cols}
+        )
+        strict_mean = (
+            {c: round(sum(r[c] for r in per_prompt) / total_n, 2) for c in cols}
+        )
+        report[method] = {
+            **identity,
+            "total_n": total_n,
+            "n": valid_n,
+            "excluded_n": len(excluded_records),
+            "empty_n": empty_n,
+            "completion_marker_only_n": marker_only_n,
+            "excluded_records": excluded_records,
+            "mean": cond_mean,
+            "strict_mean": strict_mean,
+        }
+        print(
+            f"[{method}] done: valid_n={valid_n}/{total_n}, empty={empty_n}, marker_only={marker_only_n}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     if args.out:
-        Path(args.out).write_text(json.dumps(all_scores, ensure_ascii=False, indent=2))
+        out_path = Path(args.out)
+        out_path.write_text(json.dumps(all_scores, ensure_ascii=False, indent=2))
+        summary_path = out_path.with_suffix(".summary.json")
+        summary_path.write_text(json.dumps(report, ensure_ascii=False, indent=2))
 
     print("\n===== Text Quality =====")
     cols = list(DIMS) + ["Overall"]
     print(f"{'method':<12}" + "".join(f"{c:>30}" for c in cols))
     for method in args.methods:
         m = report[method]
-        print(f"{method:<12}" + "".join(f"{m['mean'][c]:>8.2f}" for c in cols))
+        values = [m["mean"][c] for c in cols]
+        print(f"{method:<12}" + "".join(
+            f"{v:>8.2f}" if v is not None else f"{'N/A':>8}" for v in values))
     print("\nJSON:")
     print(json.dumps(report, ensure_ascii=False, indent=2))
 

@@ -33,6 +33,7 @@ import math
 import re
 import logging
 from collections import Counter
+from evaluation.Constraont_Acc.common import resolve_filter_decision
 
 BODY_FIELD = {"Week": "diary_entry", "Menu Week": "week_menu", "Floor": "plan", "Block": "plan"}
 WEIGHTS = {"substantive": 0.45, "constraint": 0.30, "anti_rep": 0.15, "distinct": 0.10}
@@ -152,7 +153,7 @@ class QualityRewardAgent:
     @classmethod
     def rollout_rewards(cls, example):
         """Compute quality rewards step by step for valid sub-plans; the output contract matches the old RewardAgent."""
-        if not (example.get("is_valid") or str(example.get("filter_response", "")).upper() == "YES"):
+        if resolve_filter_decision(example) != "accept":
             logging.info(f"Example {example.get('id', '')} skipped: not valid.")
             return example
 

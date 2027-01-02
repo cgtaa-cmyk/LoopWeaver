@@ -1,40 +1,42 @@
-import asyncio
 import logging
 import argparse
+import math
 import os
 import sys
 
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from LoopWaver_model.Agents.DPODataAgent import DPODataAgent
+from Generation_Module.generation_pairs import compact_pair
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.StreamHandler(),
-    ]
-)
 
-async def main():
-    """Main function: process command-line arguments and generate DPO data."""
+def parse_args(argv=None):
+    """Follow the same generation-stage defaults as train_pipeline.sh."""
 
     parser = argparse.ArgumentParser(description="Generate DPO training data from reward results")
     parser.add_argument("--input", type=str, default="reward_results/reward_results.json",
                       help="Path to reward results JSON file")
     parser.add_argument("--output", type=str, default="dpo_data/dpo_pairs.json",
                       help="Output path for DPO training data")
-    parser.add_argument("--format", type=str, choices=['pairs', 'training'], default='training',
-                      help="Output format: 'pairs' for detailed info, 'training' for training format")
-    parser.add_argument("--min_diff", type=float, default=0.2,
+    parser.add_argument("--format", type=str, choices=['pairs', 'training'], default='pairs',
+                      help="Detailed pairs (default), or compact training records retaining generated prose")
+    parser.add_argument("--min_diff", type=float, default=0.5,
                       help="Minimum reward difference between chosen and rejected examples")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if not math.isfinite(args.min_diff) or args.min_diff < 0:
+        parser.error("--min_diff must be finite and nonnegative")
+    return args
 
-    os.makedirs(os.path.dirname(args.output), exist_ok=True)
 
-    results = await DPODataAgent.async_generate_dpo_data(
-        args.input, args.output, args.format, args.min_diff
-    )
+def main(argv=None):
+    args = parse_args(argv)
+    from LoopWaver_model.Agents.DPODataAgent import DPODataAgent
+
+    rewards = DPODataAgent.read_json(args.input)
+    # Rank once, before the trainer checks either generated body.
+    results = DPODataAgent.extract_dpo_pairs(rewards, args.min_diff)
+    if args.format == "training":
+        results = [compact_pair(pair) for pair in results]
+    DPODataAgent.save_json(results, os.path.abspath(args.output))
 
     logging.info("=" * 50)
     logging.info("DPO DATA GENERATION SUMMARY")
@@ -42,7 +44,8 @@ async def main():
     logging.info(f"Input file: {args.input}")
     logging.info(f"Output file: {args.output}")
     logging.info(f"Format: {args.format}")
-    logging.info(f"Generated pairs: {len(results)}")
+    logging.info(f"Minimum required gap: {args.min_diff}")
+    logging.info(f"Constructed pairs before prose filtering: {len(results)}")
 
     if results:
         if args.format == 'pairs':
@@ -67,9 +70,11 @@ async def main():
     logging.info("=" * 50)
     return results
 
+
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
     try:
-        results = asyncio.run(main())
+        main()
     except Exception as e:
         logging.critical(f"An unexpected error occurred: {e}")
         raise

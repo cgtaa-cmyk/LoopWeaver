@@ -9,6 +9,7 @@ import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from LoopWaver_model.Agents.GenerationAgent import GenerationAgent
+from llms.llms import ModelConfigError, route_fingerprint
 
 async def process_example(model, example, semaphore, example_slots):
     async with example_slots:
@@ -17,6 +18,8 @@ async def process_example(model, example, semaphore, example_slots):
         while retry_count < max_retries:
             try:
                 return await GenerationAgent.async_generate(model, example, semaphore)
+            except ModelConfigError:
+                raise
             except Exception as e:
                 retry_count += 1
                 if retry_count == max_retries:
@@ -35,6 +38,7 @@ async def main():
 
     args = parser.parse_args()
     model = args.model
+    route_fingerprint(gen=model)
     input_file = args.input_file
 
     dataset = []
@@ -45,7 +49,7 @@ async def main():
         logging.info(f"Successfully loaded {len(dataset)} examples from {input_file}")
     except Exception as e:
         logging.error(f"Error loading input file {input_file}: {e}")
-        return
+        raise
 
     print(f"Processing {len(dataset)} examples")
 

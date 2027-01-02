@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import argparse
 import os
 import sys
@@ -29,8 +30,10 @@ async def main():
     parser.add_argument("--min_diff", type=float, default=0.2,
                       help="Minimum reward difference between chosen and rejected examples")
     args = parser.parse_args()
+    if not math.isfinite(args.min_diff) or args.min_diff < 0:
+        parser.error("--min_diff must be finite and nonnegative")
 
-    os.makedirs(os.path.dirname(args.output), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
 
     results = await DPODataAgent.async_generate_dpo_data(
         args.input, args.output, args.format, args.min_diff

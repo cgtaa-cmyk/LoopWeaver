@@ -11,7 +11,7 @@
 #   bash train_pipeline.sh planning   # planning training only
 #   bash train_pipeline.sh generation # generation training only
 #
-# Both stages inherit the Appendix G.1 defaults from their DPOTrainer.py scripts.
+# Both stages inherit the updated defaults from their DPOTrainer.py scripts (pass explicit flags to reproduce the archived 7B settings in Appendix G.1).
 # Adjust the config section below as needed before running.
 set -euo pipefail
 
@@ -19,9 +19,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ============================ Config ============================
 # Model name (used by Filter/Reward/Generate steps that go through llms.py, e.g. Qwen2.5-7B-Instruct / gpt-4o-mini)
-MODEL_NAME="Qwen2.5-7B-Instruct"
+MODEL_NAME="${MODEL_NAME:-Qwen2.5-7B-Instruct}"
 # Base model path (used by DPO training / LoRA merge, the real from_pretrained path)
-BASE_MODEL_PATH="/path/to/model"
+BASE_MODEL_PATH="${BASE_MODEL_PATH:-/path/to/model}"
 
 # Use a fresh output root for each run. Both stages use this same root.
 SEED_DATA="${SEED_DATA:-$ROOT/datasets/seed/data.json}"
@@ -29,8 +29,8 @@ OUT="${OUT:-$ROOT/training_output/seed_run}"
 [[ "$OUT" = /* ]] || OUT="$PWD/$OUT"
 
 # GPUs used by DPO training (data generation steps go through the vLLM service)
-GPU_PLAN=0
-GPU_GEN=1
+GPU_PLAN="${GPU_PLAN:-0}"
+GPU_GEN="${GPU_GEN:-1}"
 # ================================================================
 
 log() { echo "[$(date '+%F %T')] $*"; }
@@ -40,7 +40,7 @@ check_prompts() {
     python "$ROOT/utils/check_prompts.py" --seed "$SEED_DATA" "$@"
 }
 
-# Checkpoints are keyed by example index. Never import them from an earlier run.
+# Keep each stage and its audit files separate from earlier runs.
 start_stage() {
     mkdir -p "$OUT"
     if ! mkdir "$1"; then

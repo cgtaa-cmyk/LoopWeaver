@@ -1,9 +1,9 @@
+import asyncio
 import json
 import logging
-import re
-from llms.llms import async_call_llm
-from json_repair import repair_json
-import asyncio
+
+from evaluation.Constraont_Acc.common import parse_yes_no
+from llms.llms import ModelConfigError, async_call_llm
 
 
 class FilterAgent:
@@ -11,16 +11,30 @@ class FilterAgent:
     using an LLM to return a YES/NO judgment."""
 
     @staticmethod
+    def _mark_decision(example, decision, response=""):
+        """Keep the decision and the fields used by the reward stage in sync."""
+        example["filter_decision"] = decision
+        example["is_valid"] = decision == "accept"
+        example["filter_response"] = response
+        return example
+
+    @staticmethod
     async def async_filter_plan(model, example, semaphore):
         """Filter the plan according to the example type."""
-        if example["type"] == "Week":
+        if not example.get("prompt"):
+            logging.warning("No prompt found to filter")
+            return FilterAgent._mark_decision(example, "failed")
+        if example.get("type") == "Week":
             example = await FilterAgent.async_filter_week_plan(model, example, semaphore)
-        elif example["type"] == "Floor":
+        elif example.get("type") == "Floor":
             example = await FilterAgent.async_filter_floor_plan(model, example, semaphore)
-        elif example["type"] == "Menu Week":
+        elif example.get("type") == "Menu Week":
             example = await FilterAgent.async_filter_menu_plan(model, example, semaphore)
-        elif example["type"] == "Block":
+        elif example.get("type") == "Block":
             example = await FilterAgent.async_filter_block_plan(model, example, semaphore)
+        else:
+            logging.warning("Unknown plan type: %r", example.get("type"))
+            return FilterAgent._mark_decision(example, "failed")
 
         return example
 
@@ -29,8 +43,7 @@ class FilterAgent:
         """Filter a week plan."""
         if "weekly_plan" not in example or not example["weekly_plan"]:
             logging.warning("No weekly plan found to filter")
-            example['is_valid'] = False
-            return example
+            return FilterAgent._mark_decision(example, "failed")
 
         filter_prompt = f"""
 Given the following prompt and plan, return YES if the plan is relevant to the question and NO if it isn't. A plan is considered relevant only if it meets all of the following criteria:
@@ -66,8 +79,7 @@ Example of Irrelevant Plans:
         """Filter a floor plan."""
         if "floor_plan" not in example or not example["floor_plan"]:
             logging.warning("No floor plan found to filter")
-            example['is_valid'] = False
-            return example
+            return FilterAgent._mark_decision(example, "failed")
 
         filter_prompt = f"""
 Given the following prompt and plan, return YES if the plan is relevant to the question and NO if it isn't. A plan is considered relevant only if it meets all of the following criteria:
@@ -103,8 +115,7 @@ Example of Irrelevant Plans:
         """Filter a menu plan."""
         if "weekly_plan" not in example or not example["weekly_plan"]:
             logging.warning("No menu plan found to filter")
-            example['is_valid'] = False
-            return example
+            return FilterAgent._mark_decision(example, "failed")
 
         filter_prompt = f"""
 Given the following prompt and plan, return YES if the plan is relevant to the question and NO if it isn't. A plan is considered relevant only if it meets all of the following criteria:
@@ -140,8 +151,7 @@ Example of Irrelevant Plans:
         """Filter a block plan."""
         if "block_plan" not in example or not example["block_plan"]:
             logging.warning("No block plan found to filter")
-            example['is_valid'] = False
-            return example
+            return FilterAgent._mark_decision(example, "failed")
 
         filter_prompt = f"""
 Given the following prompt and plan, return YES if the plan is relevant to the question and NO if it isn't. A plan is considered relevant only if it meets all of the following criteria:
@@ -178,27 +188,20 @@ Example of Irrelevant Plans:
         while trial < 3:
             try:
                 async with semaphore:
-                    response = await async_call_llm(model, filter_prompt)
+                    response = await async_call_llm(model, filter_prompt, role="filter")
                 logging.info(f"Filter response: {response}")
 
-                is_valid = bool(re.fullmatch(r"\s*YES[.!]?\s*", response, re.I))
+                response = response if isinstance(response, str) else ""
+                decision = {"yes": "accept", "no": "reject"}.get(parse_yes_no(response), "failed")
+                return FilterAgent._mark_decision(example, decision, response)
 
-                example['is_valid'] = is_valid
-                example['filter_response'] = response
-
-                if is_valid:
-                    logging.info("Plan passed filtering")
-                else:
-                    logging.warning("Plan failed filtering check")
-
-                return example
-
+            except ModelConfigError:
+                raise
             except Exception as e:
                 logging.error(f"Error during plan filtering: {e}")
                 trial += 1
-                await asyncio.sleep(1 * trial)
+                if trial < 3:
+                    await asyncio.sleep(trial)
 
         logging.error("Failed to filter plan after multiple attempts")
-        example['is_valid'] = False
-        example['filter_response'] = "Error during filtering"
-        return example
+        return FilterAgent._mark_decision(example, "failed", "Error during filtering")

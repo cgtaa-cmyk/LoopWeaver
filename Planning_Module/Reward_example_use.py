@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import hashlib
 import json
 import os
 import argparse
@@ -9,6 +10,7 @@ import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from LoopWaver_model.Agents.RewardAgent import RolloutRewardAgent
+from evaluation.Constraont_Acc.common import resolve_filter_decision
 
 logging.basicConfig(
     level=logging.INFO,
@@ -21,15 +23,21 @@ logging.basicConfig(
 async def process_example(example, checkpoint_dir):
     """Process the reward calculation for a single example, including checkpoint and error handling."""
 
-    example_id = example.get('id', f"{example['type']}_{hash(example.get('prompt', ''))}")
-    checkpoint_file = os.path.join(checkpoint_dir, f'reward_checkpoint_{example_id}.json')
+    decision = resolve_filter_decision(example)
+    if decision != "accept":
+        logging.info("Skipping example with filter decision %s", decision)
+        return example
 
+    serialized = json.dumps(example, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    example_id = hashlib.sha256(serialized).hexdigest()
+    checkpoint_file = os.path.join(checkpoint_dir, f'reward_checkpoint_{example_id}.json')
     if os.path.exists(checkpoint_file):
         try:
             with open(checkpoint_file, 'r', encoding='utf-8') as f:
-                logging.info(f"Loading reward checkpoint for {example_id}")
-                return json.load(f)
-        except Exception as e:
+                cached = json.load(f)
+            if resolve_filter_decision(cached) == "accept" and "reward_stats" in cached:
+                return cached
+        except (OSError, ValueError) as e:
             logging.error(f"Error loading reward checkpoint for {example_id}: {e}")
 
     max_retries = 3
@@ -37,27 +45,23 @@ async def process_example(example, checkpoint_dir):
 
     while retry_count < max_retries:
         try:
-            if example.get('is_valid', False) or example.get('filter_response', '').upper() == "YES":
-                logging.info(f"Calculating rewards for valid example {example_id}")
+            logging.info(f"Calculating rewards for valid example {example_id}")
 
-                example_with_rewards = RolloutRewardAgent.rollout_rewards(example)
+            example_with_rewards = RolloutRewardAgent.rollout_rewards(example)
 
-                if 'reward_stats' in example_with_rewards:
-                    stats = example_with_rewards['reward_stats']
-                    logging.info(f"Reward stats for {example_id}: mean={stats['mean']:.2f}, max={stats['max']:.2f}, min={stats['min']:.2f}")
-                    if 'positive_rewards' in stats:
-                        logging.info(f"Positive rewards: {stats['positive_rewards']}/{stats.get('total_steps', 0)}")
+            if 'reward_stats' in example_with_rewards:
+                stats = example_with_rewards['reward_stats']
+                logging.info(f"Reward stats for {example_id}: mean={stats['mean']:.2f}, max={stats['max']:.2f}, min={stats['min']:.2f}")
+                if 'positive_rewards' in stats:
+                    logging.info(f"Positive rewards: {stats['positive_rewards']}/{stats.get('total_steps', 0)}")
 
-                try:
-                    with open(checkpoint_file, 'w', encoding='utf-8') as f:
-                        json.dump(example_with_rewards, f)
-                except Exception as e:
-                    logging.error(f"Error saving reward checkpoint for {example_id}: {e}")
+            try:
+                with open(checkpoint_file, 'w', encoding='utf-8') as f:
+                    json.dump(example_with_rewards, f)
+            except Exception as e:
+                logging.error(f"Error saving reward checkpoint for {example_id}: {e}")
 
-                return example_with_rewards
-            else:
-                logging.info(f"Skipping invalid example {example_id}")
-                return example
+            return example_with_rewards
 
         except Exception as e:
             retry_count += 1
@@ -100,7 +104,7 @@ async def main():
 
     filtered_examples = []
     for example in examples:
-        if args.valid_only and not (example.get('is_valid', False) or example.get('filter_response', '').upper() == "YES"):
+        if args.valid_only and resolve_filter_decision(example) != 'accept':
             continue
 
         if args.type_filter and example.get('type', '') != args.type_filter:

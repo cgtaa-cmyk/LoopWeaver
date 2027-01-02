@@ -1,8 +1,13 @@
 import json
-import random
 import logging
+import math
 import os
+import random
+
 from tqdm import tqdm
+
+from evaluation.Constraont_Acc.common import classify_exclusion, resolve_filter_decision
+
 
 class DPODataAgent:
     """Agent that generates DPO training data pairs from reward scoring results.
@@ -17,7 +22,7 @@ class DPODataAgent:
     @staticmethod
     def save_jsonl(data, file_path):
         """Save data as JSONL."""
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
         with open(file_path, 'w', encoding='utf-8') as f:
             for item in data:
                 f.write(json.dumps(item, ensure_ascii=False) + '\n')
@@ -25,52 +30,122 @@ class DPODataAgent:
     @staticmethod
     def save_json(data, file_path):
         """Save data as JSON."""
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
         with open(file_path, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
+    _METADATA_KEYS = frozenset({
+        'reward', 'advantage', 'week_id', 'floor_id', 'block_id',
+        'id_source', 'generation_status', 'diary_entry', 'week_menu',
+        'plan', 'check', 'is_valid', 'filter_decision', 'filter_response',
+        'id', 'unit_id', 'raw_response', 'generation_error', 'length_requirement',
+        'fallback_template', 'is_fallback', 'chosen_reward', 'rejected_reward',
+        'chosen_advantage', 'rejected_advantage',
+    })
+
+    @classmethod
+    def _format_field_value(cls, value):
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, list):
+            parts = [cls._format_field_value(item) for item in value]
+            return "\n".join(p for p in parts if p)
+        if isinstance(value, dict):
+            # A single event may have both a generic label and a scored name.
+            # Preserve distinct values in a deterministic order, including details.
+            keys = ('event', 'event_name', 'dish_name', 'name', 'title',
+                    'details', 'description', 'content')
+            fields = (cls._format_field_value(value[k]) for k in keys if k in value)
+            unique_fields = dict.fromkeys(text for text in fields if text)
+            if unique_fields:
+                return ": ".join(unique_fields)
+            parts = []
+            for k, v in value.items():
+                if k in cls._METADATA_KEYS:
+                    continue
+                text = cls._format_field_value(v)
+                if text:
+                    parts.append(f"{k}: {text}")
+            return "; ".join(parts)
+        return str(value).strip()
+
     @staticmethod
     def extract_content_text(step, plan_type):
-        """Extract content text according to the plan type."""
+        """Extract clean content text with unit identifier preserved and zero reward/advantage leakage.
+
+        Returns empty string when the step lacks substantive content beyond a bare unit identifier.
+        """
+        if isinstance(step, str) and step.lstrip().startswith(("{", "[")):
+            # A detailed pair may have been serialized before it reached the trainer.
+            try:
+                step = json.loads(step)
+            except json.JSONDecodeError:
+                pass  # Plain text can also start with a bracket.
+        if not isinstance(step, dict):
+            # RewardAgent wraps raw plan entries as {"content": ...}.
+            # Apply the same validation to raw and wrapped entries.
+            step = {"content": step}
+
+        plan_type = str(plan_type or "")
         if plan_type == 'Week' or plan_type.startswith('Menu'):
-            if 'events' in step:
-                if isinstance(step['events'], list):
-                    if all(isinstance(e, dict) for e in step['events']):
-                        return "\n".join([f"{e.get('event', '')}: {e.get('details', '')}" for e in step['events']])
-                    else:
-                        return "\n".join(step['events'])
-                else:
-                    return str(step['events'])
-            elif 'dishes' in step:
-                if isinstance(step['dishes'], list):
-                    return "\n".join(str(dish) for dish in step['dishes'])
-                else:
-                    return str(step['dishes'])
-            else:
-                return str(step)
-
+            id_key = 'week_id'
+            primary_keys = (
+                'events', 'event', 'event_name', 'dishes', 'dish_name',
+                'special_events', 'special_dishes',
+                'activities', 'menu', 'description', 'details', 'content',
+            )
         elif plan_type == 'Floor':
-            if 'purpose' in step:
-                return f"{step.get('floor_id', '')}: {step['purpose']}"
-            else:
-                return str(step)
-
+            id_key = 'floor_id'
+            primary_keys = (
+                'purpose', 'special_features', 'features', 'facilities',
+                'description', 'details', 'content',
+            )
         elif plan_type == 'Block':
-            if 'use' in step:
-                return f"{step.get('block_id', '')}: {step['use']}"
-            else:
-                return str(step)
+            id_key = 'block_id'
+            primary_keys = (
+                'use', 'purpose', 'special_features', 'features', 'facilities',
+                'description', 'details', 'content',
+            )
+        else:
+            id_key = None
+            primary_keys = ()
 
-        return str(step)
+        unit_id = str(step.get(id_key, '') or '').strip() if id_key else ''
+        body_parts = []
+        seen_keys = set()
+        for key in primary_keys:
+            if key in step:
+                seen_keys.add(key)
+                text = DPODataAgent._format_field_value(step.get(key))
+                if text:
+                    body_parts.append(text)
+
+        if not body_parts:
+            for key, val in step.items():
+                if key in DPODataAgent._METADATA_KEYS or key in seen_keys:
+                    continue
+                text = DPODataAgent._format_field_value(val)
+                if text:
+                    body_parts.append(text)
+
+        body = "\n".join(body_parts).strip()
+        # Validate before adding the ID. A title or completion marker is not a target.
+        if body.isdecimal() or classify_exclusion(body) is not None:
+            return ""
+        return f"{unit_id}: {body}" if unit_id else body
 
     @staticmethod
     def extract_dpo_pairs(reward_results, min_reward_diff=0.2):
         """Extract positive/negative sample pairs from reward scores."""
+        if not math.isfinite(min_reward_diff) or min_reward_diff < 0:
+            raise ValueError("min_reward_diff must be finite and nonnegative")
         dpo_pairs = []
         valid_count = 0
 
         for item in tqdm(reward_results, desc="Extracting DPO pairs"):
-            if not item.get('is_valid') and not item.get('filter_response', '').upper() == 'YES':
+            if resolve_filter_decision(item) != 'accept':
                 continue
             if 'reward_stats' not in item:
                 continue
@@ -92,11 +167,17 @@ class DPODataAgent:
             max_steps = item.get('max_reward_steps', [])
             min_steps = item.get('min_reward_steps', [])
 
-            if not max_steps or not min_steps or max_steps[0].get('reward', 0) == min_steps[0].get('reward', 0):
+            if not max_steps or not min_steps:
                 continue
 
             reward_diff = max_steps[0].get('reward', 0) - min_steps[0].get('reward', 0)
-            if reward_diff < min_reward_diff:
+            # Scores are in [0, 1]. Allow floating-point round-off at the
+            # inclusive cutoff (e.g. 0.7 - 0.5), without rounding the scores.
+            if not math.isfinite(reward_diff) or reward_diff <= 0:
+                continue
+            if reward_diff < min_reward_diff and not math.isclose(
+                reward_diff, min_reward_diff, rel_tol=0.0, abs_tol=1e-15
+            ):
                 logging.debug(f"Skipping pair with small reward diff: {reward_diff}")
                 continue
 
@@ -126,23 +207,43 @@ class DPODataAgent:
 
     @staticmethod
     def format_for_training(dpo_pairs):
-        """Format DPO pairs into the training format."""
+        """Format DPO pairs into the training format, dropping empty, ID-only, or identical pairs."""
         training_data = []
 
         for pair in dpo_pairs:
-            chosen_text = DPODataAgent.extract_content_text(pair['chosen'], pair['type'])
-            rejected_text = DPODataAgent.extract_content_text(pair['rejected'], pair['type'])
+            chosen_text = DPODataAgent.extract_content_text(pair['chosen'], pair['type']).strip()
+            rejected_text = DPODataAgent.extract_content_text(pair['rejected'], pair['type']).strip()
+
+            if not chosen_text or not rejected_text:
+                logging.warning("Skipping DPO pair %s with empty or ID-only content", pair.get('id'))
+                continue
+            if chosen_text == rejected_text:
+                logging.warning("Skipping DPO pair %s with identical chosen/rejected text", pair.get('id'))
+                continue
 
             sample = {
-                'id': pair['id'],
                 'prompt': pair['prompt'],
                 'chosen': chosen_text,
                 'rejected': rejected_text,
                 'type': pair['type']
             }
+            if 'id' in pair:
+                sample['id'] = pair['id']
             training_data.append(sample)
 
         return training_data
+
+    @classmethod
+    def load_planning_pairs(cls, path, split="train"):
+        """Apply the planning export checks to compact and detailed pairs on disk."""
+        data = cls.read_json(path)
+        if not isinstance(data, list):
+            raise ValueError("Expected a JSON list of planning preference pairs")
+        records = cls.format_for_training(data)
+        logging.info("Planning %s pairs: input=%d retained=%d", split, len(data), len(records))
+        if split == "train" and not records:
+            raise ValueError("No usable planning training pairs after validation")
+        return records
 
     @staticmethod
     def generate_dpo_data(reward_file, output_file, format_type='training', min_reward_diff=0.2):
@@ -163,7 +264,7 @@ class DPODataAgent:
             logging.info(f"Loaded {len(reward_results)} examples from {reward_file}")
         except Exception as e:
             logging.error(f"Error reading reward file: {e}")
-            return []
+            raise
 
         dpo_pairs = DPODataAgent.extract_dpo_pairs(reward_results, min_reward_diff)
 

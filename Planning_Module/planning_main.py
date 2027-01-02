@@ -9,6 +9,8 @@ import sys
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from LoopWaver_model.Agents.PlanningAgent import PlanningAgent
+from llms.llms import ModelConfigError, checkpoint_key, route_fingerprint
+from copy import deepcopy
 
 logging.basicConfig(
     level=logging.INFO,
@@ -21,8 +23,10 @@ logging.basicConfig(
 async def process_example(model, example, semaphore, checkpoint_dir):
     """Process the plan generation flow for a single example, including checkpoint and error handling."""
 
-    example_id = example.get('id', f"{example['type']}_{hash(example['prompt'])}")
+    route = route_fingerprint(plan=model)
+    example_id = checkpoint_key(example, route)
     checkpoint_file = os.path.join(checkpoint_dir, f'plan_checkpoint_{example_id}.json')
+    example = deepcopy(example)
 
     if os.path.exists(checkpoint_file):
         try:
@@ -40,6 +44,9 @@ async def process_example(model, example, semaphore, checkpoint_dir):
             logging.info(f"Creating plan for example {example_id}")
             example = await PlanningAgent.async_create_hierarchy(model, example, semaphore)
 
+            if not any(example.get(k) for k in ("weekly_plan", "block_plan", "floor_plan")):
+                example["error"] = "No valid plan"
+                return example
             try:
                 with open(checkpoint_file, 'w', encoding='utf-8') as f:
                     json.dump(example, f)
@@ -48,6 +55,8 @@ async def process_example(model, example, semaphore, checkpoint_dir):
 
             return example
 
+        except ModelConfigError:
+            raise
         except Exception as e:
             retry_count += 1
             if retry_count >= max_retries:
@@ -74,6 +83,7 @@ async def main():
                       help="Number of examples to sample from the dataset (default: 400)")
 
     args = parser.parse_args()
+    route_fingerprint(plan=args.model)
 
     output_dir = args.output_dir
     checkpoint_dir = os.path.join(output_dir, "checkpoints")
@@ -92,8 +102,7 @@ async def main():
             examples = random.sample(examples, args.sample_count)
             logging.info(f"Sampled {len(examples)} examples for testing")
     else:
-        logging.error("Examples file not found or invalid.")
-        return
+        raise FileNotFoundError(args.examples_file)
 
     for i, example in enumerate(examples):
         example['id'] = f"{example['type']}_{i}"
