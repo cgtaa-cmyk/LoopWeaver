@@ -2,12 +2,6 @@
 
 Official resources of "LoopWeaver: Weaving Feedback Loops into Hierarchical Generation under Constraints". Yifan Zhu, Guanting Chen, Bing Wei, Haoran Luo. **NeurIPS 2026**.
 
-> **Audit & Reproducibility Notes**
-> - **Independent Two-Stage Initialization**: In the reported experiments and `train_pipeline.sh`, the planning DPO and generation DPO stages initialize independently from `BASE_MODEL_PATH` (coupled via the shared deterministic reward and feed-forward inference rather than chaining merged weights). `Generation_Module/merge_lora_model.py` saves the tokenizer alongside merged weights.
-> - **Evaluation Protocol**: Reported `mean ± std` values reflect three repeated judge evaluation runs over a single generation run (evaluator variability). `evaluation/eval_quality.py` excludes both empty and completion/start-marker-only outputs (including repeated markers, logged in `excluded_records[].reason`) and outputs strict full-set scores. In `evaluation/Constraont_Acc/common.py`, `LOOPWEAVER_ENFORCE_BOUNDS=1` (default) filters 6 out-of-range Menu Week keys (W53–W55 across test IDs 343, 380, 385, 397; 6,316 in-range checks vs. 6,322 raw checks) and falls back to task-type limits (`52`/`100`) if `number` is absent; online evaluation and offline audit share the same strict `parse_yes_no()` parser.
-> - **Explicit Role Routing, Budgets, and Control Flow**: `llms/llms.py` explicitly routes `role="base" | "plan" | "gen" | "filter"` calls (passed by `BaselineGen.py`, `PlanningAgent.py`, `GenerationAgent.py`, and `FilterAgent.py`) via independent `LOOPWEAVER_{BASE,PLAN,GEN,FILTER}_{API_BASE,API_KEY,MODEL_ID}` and `LOOPWEAVER_{BASE,PLAN,GEN_SEGMENT,FILTER}_MAX_TOKENS` settings (not silently overridden by `LOOPWEAVER_API_MODEL_ID` when `role` is explicit). `GenerationAgent.py` exits the Floor retry loop on parse success (`break`), initializes `length_requirement` outside the loop, and bounds diary length refinement (`LOOPWEAVER_MAX_REFINE_ITERS=3`); logged Floor runtimes in the paper reflect pre-fix measured runs.
-> - **Training & Reward Implementation**: (1) `Planning_Module/DPOTrainer.py` builds prompts strictly from `(type, prompt)` without injecting `chosen` and passes `max_length`/`max_prompt_length` to `DPOConfig`; (2) `Generation_Module/DPOTrainer.py` strips `reward`/`advantage` metadata via an explicit target whitelist and uses segment-generation instructions; (3) `RewardAgent.py` supports both single-integer and hyphenated block-range keys (with or without explicit coordinates); and (4) diary birthday partial credit is strictly scoped to the matching week and specific member identifier. Final benchmark evaluation uses the independent evaluator in `evaluation/`.
-
 ## Overview
 
 <div align="center">
@@ -66,23 +60,7 @@ Generate the preference data locally from [400 seed prompts](datasets/seed/data.
 
 Periodic evaluation is off by default. Set --evaluation_strategy steps on the trainer to enable it. The two passes can produce identical outputs or pairs. A dev metric measures performance on familiar prompts and cannot establish generalization to unseen prompts. Use [the benchmark](datasets/test/data.json) for evaluation.
 
-#### DPO training settings
-
-For new runs, both [planning](Planning_Module/DPOTrainer.py) and [generation](Generation_Module/DPOTrainer.py) default to the updated trainer settings in the first column below (whereas Appendix G.1 Tables 5–6 document the archived Qwen2.5-7B run settings in the two right-hand columns). Both stages use AdamW, learning rate `5e-6`, DPO beta `0.1`, label smoothing `0.05`, LoRA alpha `32` and bfloat16.
-
-| Trainer argument | Default for both stages | Archived 7B planning | Archived 7B generation |
-|---|---:|---:|---:|
-| `--lora_rank` | 16 | 8 | 8 |
-| `--num_train_epochs` | 3 | 10 | 1 |
-| `--lora_dropout` | 0.05 | 0.1 | 0.05 |
-| `--disable_dropout` | false | true | true |
-| `--per_device_train_batch_size` | 1 | 1 | 2 |
-| `--gradient_accumulation_steps` | 16 | 1 | 1 |
-| `--warmup_ratio` | 0.1 | 0 | 0 |
-
-The two archive columns describe one Qwen2.5-7B training run from October 2026 (2,140 planning steps and 107 generation steps). The saved training arguments disabled dropout in both stages despite the dropout rates in the adapter configurations.
-
-The [previous pipeline](https://github.com/cgtaa-cmyk/LoopWeaver/blob/18fc57ef2e5825fd988b8b609227e0e7e9a12ddd/train_pipeline.sh) used rank 8 and requested 10 epochs for both stages. When reproducing a specific checkpoint, pass its recorded settings to the corresponding trainer.
+Training hyperparameters can be configured in the [planning](Planning_Module/DPOTrainer.py) and [generation](Generation_Module/DPOTrainer.py) trainers. To reproduce the reported Qwen2.5-7B experiments, override the current defaults with the stage-specific settings in Appendix G.1 (Tables 5–6).
 
 #### Run the pipeline
 
