@@ -47,7 +47,7 @@ Start a vLLM server serving the base (or trained) model before running inference
 
 Each role's `LOOPWEAVER_{ROLE}_API_BASE` and `LOOPWEAVER_{ROLE}_API_KEY` take precedence over `LOOPWEAVER_API_BASE` and `LOOPWEAVER_API_KEY`, respectively. The defaults are `http://127.0.0.1:8004/v1` and `EMPTY`. The `gpt-4o-mini` client uses separate `GPT4O_*` settings.
 
-Table 3(b) uses a `Llama-3.1-8B-Instruct` deployment. The default in [train_pipeline.sh](train_pipeline.sh) is a separate `Qwen2.5-7B-Instruct` deployment. To reproduce Table 3(b), configure the model name, base checkpoint and serving endpoints for the Llama run.
+To reproduce Table 3(b), configure the model, checkpoint and serving endpoints according to the experimental settings described in the paper.
 
 ### Training
 
@@ -111,11 +111,7 @@ To use a custom seed pool, set `SEED_DATA` to a JSON file with the fields below.
 | `checks_range` | Range constraints (span multiple units), keyed by unit index. |
 | `checks_periodic` | Periodic constraints, keyed by unit index. |
 
-### Data version note
-
-In [revision 94ea682](https://github.com/cgtaa-cmyk/LoopWeaver/tree/94ea682e2002a31d8c1585dfb6405a1302258362/datasets), the published script read separate train and dev files. Rows 401–500 of that dev file were identical to test rows 1–100 (all 100 Week examples, counting from 1). This revision removes the static dev file and renames the unchanged train file to `datasets/seed/data.json`. The test file is unchanged.
-
-The seed and test files have no identical normalized prompts. One Week example (seed row 43, test row 1) shares all three sets of checks and differs only in the minimum length per entry (200 versus 100 words).
+An [earlier release](https://github.com/cgtaa-cmyk/LoopWeaver/tree/94ea682e2002a31d8c1585dfb6405a1302258362/datasets) included 100 test diary examples in a development file, which has since been removed. The current seed and test sets contain no identical normalized prompts, although one pair shares the same constraints with different minimum word counts.
 
 ## Quick Start
 
